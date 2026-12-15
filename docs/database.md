@@ -126,6 +126,24 @@ The default is `EXECUTED` so that a database upgraded in place keeps its
 previous behaviour exactly: before this column, the mere existence of a
 `position_logs` row blocked a replay.
 
+## `kill_switch_days` — Daily-loss kill switch state
+
+One row per UTC day on which an entry was evaluated with the kill switch on
+(see [Signal Execution](signal-execution.md#daily-loss-kill-switch)). Created
+with `CREATE TABLE IF NOT EXISTS`, so an existing database gains it on the next
+start.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `day` | TEXT PK | `YYYY-MM-DD`, UTC |
+| `start_equity` | REAL | Equity at the day's first evaluated entry (the baseline) |
+| `tripped_at` | TEXT | When the limit was reached; `NULL` while trading is allowed |
+| `tripped_equity` | REAL | Equity that tripped it |
+| `tripped_reason` | TEXT | Which limit, with the numbers |
+| `created_at` | TEXT | Row insertion time |
+
+Deleting a day's row re-arms the switch for that day (with a new baseline).
+
 ## `notifications` — Telegram outbox (store-and-forward)
 
 A durable queue of pending Telegram messages. `NotificationJob` polls this table every 1 s. A due row is **claimed before it is sent** — `attempts` is incremented and `next_attempt_at` pushed out, conditional on the `attempts` value the poll read — and only then handed to Telegram; it is hard-deleted on success, and a failure records `last_error` (the claim already counted the attempt). Backoff is exponential (`5s → 30s → 2m → 10m`) and rows whose `attempts >= max_attempts` become dead-letters, left in place. Claiming first is what makes `max_attempts` bound **sends** rather than failures: the job used to send and then delete, so a crash in between re-sent the message on every later poll.

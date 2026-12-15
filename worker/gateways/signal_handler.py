@@ -143,6 +143,32 @@ class SignalHandler:
         )
     return positions[0]
 
+  @staticmethod
+  def _foreign_cycle_reason(
+    signal: SignalSchema, db_pos: Optional[Dict[str, Any]]
+  ) -> Optional[str]:
+    """Why *db_pos* must not be closed by *signal*, or ``None`` when it may be.
+
+    With one position per (strategy, symbol) the tracked row is found without
+    the ``signal_uxid``, so a late exit of an earlier cycle — an SL alert that
+    arrives after the next cycle's entry already filled — would resolve to the
+    *new* position and close it. When both the signal and the row carry a uxid
+    they must agree; when either lacks one (a legacy row, a position imported by
+    the reconciler) the old (strategy, symbol) behaviour is kept, because there
+    is nothing to compare.
+    """
+    if not db_pos:
+      return None
+    signal_uxid = (signal.signal_uxid or "").strip().upper()
+    row_uxid = str(db_pos.get("signal_uxid") or "").strip().upper()
+    if not signal_uxid or not row_uxid or signal_uxid == row_uxid:
+      return None
+    return (
+      f"{signal.action.value} for {signal.symbol} belongs to cycle {signal_uxid}, "
+      f"but the tracked position is cycle {row_uxid} — not closed (late exit of an "
+      f"earlier cycle)."
+    )
+
   # ------------------------------------------------------------------ #
   #  Template: DB lookup + MT5 guard + inject source_ticket              #
   # ------------------------------------------------------------------ #
@@ -179,6 +205,11 @@ class SignalHandler:
         "Position may have been closed already."
       )
       return TradeResult.fail(no_db_comment)
+
+    foreign = self._foreign_cycle_reason(signal, db_pos)
+    if foreign is not None:
+      logger.warning(f"[SignalHandler] {foreign}")
+      return TradeResult.fail(foreign)
 
     logger.info(
       f"[SignalHandler] DB position found | "
@@ -506,25 +537,15 @@ class SignalHandler:
       )
       return None
 
-  def _handle_flat(self, signal: SignalSchema) -> TradeResult:
-    """FLAT: close all MT5 positions regardless of DB state, then sync DB.
+  def _flat_owned_position(
+    self, signal: SignalSchema, uxid: Optional[str]
+  ) -> tuple[Optional[dict], Optional[TradeResult]]:
+    """The tracked row a FLAT acts on, and the refusal when it must not act.
 
-    Unlike TP2/SL/R_SL, FLAT must not be gated on a DB record. When the DB
-    is out of sync (position exists in MT5 but not in DB), other full-close
-    handlers would bail early and leave the position open. FLAT always
-    attempts the MT5 close first, then reconciles the DB afterward.
-
-    When one strategy may hold several positions on the symbol, a FLAT still
-    belongs to the signal that sent it: the close is scoped to the ticket
-    tracked for that ``signal_uxid`` so the siblings keep running. If no row
-    resolves for the uxid there is nothing this signal owns, and the
-    DB-out-of-sync fallback does NOT apply — a strategy-wide close would
-    flatten every sibling signal's live position to clean up one that is
-    already gone. The untracked position such a fallback exists for is left to
-    the close detector / reconciler instead, which is the same trade-off the
-    entry path and the unscoped-retry guard below already make.
+    Returns ``(row, None)`` to proceed (``row`` may be None for an unscoped
+    FLAT) or ``(row, refusal)`` when the uxid tracks nothing or the row belongs
+    to an earlier cycle.
     """
-    uxid = self._uxid_scope(signal)
     try:
       owned = self._get_db_position(signal.strategy, signal.symbol, signal_uxid=uxid)
     except PositionStoreUnavailableError:
@@ -549,9 +570,37 @@ class SignalHandler:
         signal.symbol,
         uxid,
       )
-      return TradeResult.fail(
+      return owned, TradeResult.fail(
         f"No tracked position for {signal.symbol} signal {uxid} [FLAT]"
       )
+    foreign = self._foreign_cycle_reason(signal, owned)
+    if foreign is not None:
+      logger.warning("[SignalHandler._handle_flat] %s", foreign)
+      return owned, TradeResult.fail(foreign)
+    return owned, None
+
+  def _handle_flat(self, signal: SignalSchema) -> TradeResult:
+    """FLAT: close all MT5 positions regardless of DB state, then sync DB.
+
+    Unlike TP2/SL/R_SL, FLAT must not be gated on a DB record. When the DB
+    is out of sync (position exists in MT5 but not in DB), other full-close
+    handlers would bail early and leave the position open. FLAT always
+    attempts the MT5 close first, then reconciles the DB afterward.
+
+    When one strategy may hold several positions on the symbol, a FLAT still
+    belongs to the signal that sent it: the close is scoped to the ticket
+    tracked for that ``signal_uxid`` so the siblings keep running. If no row
+    resolves for the uxid there is nothing this signal owns, and the
+    DB-out-of-sync fallback does NOT apply — a strategy-wide close would
+    flatten every sibling signal's live position to clean up one that is
+    already gone. The untracked position such a fallback exists for is left to
+    the close detector / reconciler instead, which is the same trade-off the
+    entry path and the unscoped-retry guard below already make.
+    """
+    uxid = self._uxid_scope(signal)
+    owned, refusal = self._flat_owned_position(signal, uxid)
+    if refusal is not None:
+      return refusal
     position_ticket = owned["ref_source_id"] if (uxid and owned) else None
     result = self.strategy.close_all_positions(
       signal.symbol,

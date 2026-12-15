@@ -250,6 +250,24 @@ def _ensure_retrofit_columns(conn) -> None:
     _ensure_column(conn, table, column, column_type)
 
 
+# ── Daily-loss kill switch ─────────────────────────────────────────────────
+#
+# One row per UTC day the switch was consulted: the equity recorded at its first
+# check that day (the baseline losses are measured from) and, once a limit is
+# hit, when and at what equity it tripped. Kept in SQLite rather than memory so
+# a restart neither resets the baseline nor re-opens a tripped day.
+_KILL_SWITCH_DAYS_TABLE = """
+    CREATE TABLE IF NOT EXISTS kill_switch_days (
+        day             TEXT     PRIMARY KEY,
+        start_equity    REAL     NOT NULL,
+        tripped_at      DATETIME,
+        tripped_equity  REAL,
+        tripped_reason  TEXT,
+        created_at      DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+"""
+
+
 def _create_tables(conn) -> None:
   conn.execute(_POSITIONS_TABLE)
   conn.execute(_POSITION_LOGS_TABLE)
@@ -260,6 +278,7 @@ def _create_tables(conn) -> None:
   conn.execute(_NOTIFICATION_CYCLE_CHATS_TABLE)
   conn.execute(_NOTIFICATION_CYCLE_CHATS_KEY_INDEX)
   conn.execute(_NOTIFICATION_CYCLE_CHATS_PENDING_INDEX)
+  conn.execute(_KILL_SWITCH_DAYS_TABLE)
   _ensure_retrofit_columns(conn)
   conn.execute(_DROP_LEGACY_ONE_ACTIVE_INDEX)
   conn.execute(_ONE_ACTIVE_INDEX)

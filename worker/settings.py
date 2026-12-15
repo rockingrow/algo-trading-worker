@@ -304,6 +304,15 @@ class StrategySettings(BaseSettings):
   max_entry_drift_percent: float = _opt(
     0.5, "MAX_ENTRY_DRIFT_PERCENT", "max_entry_drift_percent"
   )
+  # Maximum age (seconds) of a LONG/SHORT entry, measured from the payload's own
+  # ``timestamp`` to the moment the worker handles it. An older entry is
+  # rejected, never placed. Exits are not aged: a late close still has to run.
+  # The payload timestamp must be the alert's send time in UTC (TradingView's
+  # ``{{timenow}}``) — a bar time is already up to one timeframe old when it
+  # fires, and a timestamp without a zone is read as UTC. 0 disables the check.
+  max_signal_age_seconds: float = _opt(
+    0, "MAX_SIGNAL_AGE_SECONDS", "max_signal_age_seconds", ge=0
+  )
   # Per-strategy MT5 magic numbers. The broker now owns this mapping and pushes it
   # on connect in the WORKER_CONNECTED_ACK (``strategy_magic_map``), scoped to the
   # strategies this worker subscribes to — BaseSignalProcessor.
@@ -351,6 +360,24 @@ class RiskSettings(BaseSettings):
   #   unset → defer to ``position.use_equity_sizing`` in the signal payload;
   #           when that is absent too, keep the legacy behaviour
   #           (VOLUME_DECISION_ENABLED decides, risk sizing off CAPITAL).
+  # Daily-loss kill switch. While enabled, the worker records its account equity
+  # at the first check of each UTC day; once equity has fallen from that baseline
+  # by KILL_SWITCH_MAX_DAILY_LOSS (account currency) or by
+  # KILL_SWITCH_MAX_DAILY_LOSS_PERCENT (of the baseline) — whichever is hit first,
+  # floating losses included — every new LONG/SHORT is rejected until the next
+  # UTC day. Exits keep running and open positions are not closed. A limit of 0
+  # disables that limit; with both at 0 the switch never trips.
+  kill_switch_enabled: bool = _opt(False, "KILL_SWITCH_ENABLED", "kill_switch_enabled")
+  kill_switch_max_daily_loss: float = _opt(
+    0.0, "KILL_SWITCH_MAX_DAILY_LOSS", "kill_switch_max_daily_loss", ge=0
+  )
+  kill_switch_max_daily_loss_percent: float = _opt(
+    0.0,
+    "KILL_SWITCH_MAX_DAILY_LOSS_PERCENT",
+    "kill_switch_max_daily_loss_percent",
+    ge=0,
+    le=100,
+  )
   # Maximum number of concurrently open orders (OPENED/TP1 positions) this worker
   # may hold. A new entry (LONG/SHORT) that would exceed the cap is not sent to the
   # broker: it is recorded with status REJECTED, reported to the broker on the TRADE

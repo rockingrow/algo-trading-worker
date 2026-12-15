@@ -12,6 +12,7 @@ from typing import Optional
 
 from worker.db import db_init
 from worker.db.repository import (
+  KillSwitchRepository,
   NotificationCycleRepository,
   NotificationOutboxRepository,
   PositionRepository,
@@ -35,10 +36,12 @@ class DBService:
     positions: Optional[PositionRepository] = None,
     notifications: Optional[NotificationOutboxRepository] = None,
     cycles: Optional[NotificationCycleRepository] = None,
+    kill_switch: Optional[KillSwitchRepository] = None,
   ) -> None:
     self.positions = positions or PositionRepository()
     self.notifications = notifications or NotificationOutboxRepository()
     self.cycles = cycles or NotificationCycleRepository()
+    self.kill_switch = kill_switch or KillSwitchRepository()
 
   def initialize(self):
     db_init()

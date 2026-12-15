@@ -690,6 +690,69 @@ def _quoting_handler(proc, quote, result):
   return seen
 
 
+def test_entry_without_sl_is_rejected_before_any_lookup():
+  proc = FakeProcessor({"success": True, "ticket": 1})
+  seen = _capturing_handler(proc, {"success": True})
+
+  proc._process_message(
+    NatsSubjectEnum.SIGNAL,
+    make_signal(SignalActionEnum.LONG, sl=None).model_dump_json(),
+  )
+
+  assert seen == []
+  assert proc.db.inserted == []
+  assert len(proc.db.rejected) == 1
+  assert "no stop-loss" in proc.db.rejected[0]["comment"]
+
+
+def test_entry_older_than_max_signal_age_is_rejected():
+  proc = FakeProcessor({"success": True, "ticket": 1})
+  proc.settings = {"max_signal_age_seconds": 60}
+  seen = _capturing_handler(proc, {"success": True})
+
+  # make_signal's timestamp is a fixed date in the past.
+  proc._process_message(
+    NatsSubjectEnum.SIGNAL, make_signal(SignalActionEnum.LONG).model_dump_json()
+  )
+
+  assert seen == []
+  assert "MAX_SIGNAL_AGE_SECONDS" in proc.db.rejected[0]["comment"]
+
+
+def test_exit_is_never_aged_or_sl_checked():
+  proc = FakeProcessor({"success": True, "ticket": 1, "price": 2000.0, "volume": 0.1})
+  proc.settings = {"max_signal_age_seconds": 60}
+  seen = _capturing_handler(proc, {"success": True, "price": 2000.0, "volume": 0.1})
+
+  proc._process_message(
+    NatsSubjectEnum.SIGNAL,
+    make_signal(SignalActionEnum.SL, sl=None).model_dump_json(),
+  )
+
+  assert len(seen) == 1
+  assert proc.db.rejected == []
+
+
+def test_entry_rejected_when_kill_switch_tripped():
+  proc = FakeProcessor({"success": True, "ticket": 1})
+  proc.settings = {"kill_switch_enabled": True, "kill_switch_max_daily_loss": 50}
+  tripped = {
+    "start_equity": 1000.0,
+    "tripped_at": "2026-05-29 10:00:00",
+    "tripped_equity": 940.0,
+    "tripped_reason": "loss 60.00 >= KILL_SWITCH_MAX_DAILY_LOSS 50",
+  }
+  proc.db.kill_switch = SimpleNamespace(get_day=lambda day: tripped)
+  seen = _capturing_handler(proc, {"success": True})
+
+  proc._process_message(
+    NatsSubjectEnum.SIGNAL, make_signal(SignalActionEnum.LONG).model_dump_json()
+  )
+
+  assert seen == []
+  assert "kill switch tripped" in proc.db.rejected[0]["comment"]
+
+
 def test_entry_rejected_when_market_already_past_tp():
   # The XPDUSD failure: signal planned at 1375 with TP 1377, but the ask has
   # already run to 1388. The entry must never reach the broker.

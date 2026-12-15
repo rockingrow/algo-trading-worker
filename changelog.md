@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Entries without a stop-loss are rejected.** A `LONG`/`SHORT` whose `position.sl` is missing or `<= 0` is recorded `REJECTED` and never sent: without a server-side stop nothing bounds the loss. Exits are not affected.
+- **Daily-loss kill switch.** `KILL_SWITCH_ENABLED` (default `false`), `KILL_SWITCH_MAX_DAILY_LOSS` (account currency) and `KILL_SWITCH_MAX_DAILY_LOSS_PERCENT` (of the day's starting equity); `0` disables a limit, whichever limit is reached first trips. The first entry of each UTC day records live equity (floating P/L included) in the new `kill_switch_days` table; once equity has fallen by the limit, every further entry that day is rejected. Nothing is closed and exits still run. The trip is stored, so it survives a restart. If equity cannot be read the entry is allowed, with a warning.
+- **Optional signal-age guard for entries.** `MAX_SIGNAL_AGE_SECONDS` (default `0` = off) rejects an entry whose payload `timestamp` is older than the limit. Only enable it when the producer stamps the decision time in UTC (TradingView `{{timenow}}`).
+
+### Changed
+
+- **An exit from an earlier cycle no longer closes a newer position.** `TP1`/`TP2`/`SL`/`R_SL`/`FLAT` whose `signal_uxid` differs from the tracked row's is now refused regardless of `FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL`; before, with that setting off, the uxid was ignored and a late exit closed whatever position the strategy held on the symbol. Rows or payloads without a uxid keep the old behaviour.
+
 ### Fixed
 
 - **What the retry replay drops, and why, is now in the docs.** No behaviour changed. The NATS reference said a replayed signal is age-gated against `MAX_RETRY_TIMEOUT` on its own `timestamp` but not where that window comes from or what it is measured from: it is 60 s fixed in `worker/settings.py` (no env var), it measures from the instant the **producer** stamped rather than from when the broker stored or replayed the signal, and an unreadable `timestamp` is dropped as well. So a producer that stamps anything other than the moment it decided — a bar's open time instead of its close — publishes signals this gate can never admit on a timeframe above a minute, and the broker's own selection window (`max_retry_timeout`, default 60 s) narrows it independently; the effective catch-up window is whichever is smaller. The `signal_uxid` notes were corrected alongside: under `FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL` the field is addressing and not only correlation (it is the third component of the position key, so a `FLAT` is scoped to its own ticket and closes nothing when the uxid tracks no row), and it arrives upper-cased, which the sample payload now shows.

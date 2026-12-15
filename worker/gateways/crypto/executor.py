@@ -228,6 +228,25 @@ class CryptoExecutor:
       return None
     return price if price and price > 0 else None
 
+  def account_equity(self) -> Optional[float]:
+    """The account's live equity, or ``None`` when the platform cannot report it.
+
+    Read by the daily-loss kill switch; never raises, because a failed read must
+    not stop the signal path (the switch then skips the check).
+    """
+    try:
+      account = self._gateway.get_account()
+    except Exception:
+      logger.exception("[account_equity] Could not read the account snapshot")
+      return None
+    if not account:
+      return None
+    try:
+      equity = float(account.get("equity"))
+    except (TypeError, ValueError):
+      return None
+    return equity if equity > 0 else None
+
   def _uses_payload_quantity(self, signal: SignalSchema) -> bool:
     """True when this entry must be sized from ``signal.quantity``.
 

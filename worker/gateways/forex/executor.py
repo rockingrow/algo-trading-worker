@@ -157,6 +157,25 @@ class ForexExecutor:
     account = self._gateway.get_account()
     return account.get("equity") if account else None
 
+  def account_equity(self) -> Optional[float]:
+    """The account's live equity, or ``None`` when the platform cannot report it.
+
+    Read by the daily-loss kill switch; never raises, because a failed read must
+    not stop the signal path (the switch then skips the check).
+    """
+    try:
+      account = self._gateway.get_account()
+    except Exception:
+      logger.exception("[account_equity] Could not read the account snapshot")
+      return None
+    if not account:
+      return None
+    try:
+      equity = float(account.get("equity"))
+    except (TypeError, ValueError):
+      return None
+    return equity if equity > 0 else None
+
   # ── Position queries ──────────────────────────────────────────────────── #
 
   def get_open_positions(

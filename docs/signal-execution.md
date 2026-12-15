@@ -11,6 +11,48 @@ Every incoming signal is parsed into a `SignalSchema` and passed to `SignalHandl
 | **3 — Full Exit** | `TP2` / `SL` / `R_SL` | Close ALL open volume using the **actual live `position.volume`** — signal `quantity` is intentionally ignored |
 | **4 — Flat** | `FLAT` | Close all `OPENED`/`TP1` positions for the strategy+symbol at market price, marks status `FLATTED`. Under `FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL` the close is narrowed to the one ticket the payload's `signal_uxid` tracks, so the strategy's sibling signals on that symbol keep running — and a `FLAT` whose uxid resolves to no tracked row closes **nothing** rather than falling back to the symbol-wide close, which would flatten those siblings to clean up one position that is already gone. The DB row is synced to `FLATTED` without a close **only** when the broker reports nothing to close (`TradeFailureEnum.NO_POSITION`). A close the broker refuses, or one that leaves a ticket open, leaves the row open, because the position is still live |
 
+### Entry policy gates — what refuses an entry before it is sent
+
+`SignalProcessor._entry_rejection` runs these in order for `LONG`/`SHORT`
+only; the first that answers rejects the entry (recorded `REJECTED`, never sent
+to the platform). Exits are never gated by them — being unable to close is
+worse than any of these risks.
+
+| Gate | Setting | Refuses |
+| --- | --- | --- |
+| No stop-loss | always on | An entry whose `position.sl` is missing or `<= 0`. A position with no server-side stop has no bound on its loss |
+| Signal age | `MAX_SIGNAL_AGE_SECONDS` (default `0` = off) | An entry whose payload `timestamp` is older than the limit. A timestamp without a zone is read as UTC; a future or unreadable one passes. Only correct when the producer stamps the decision time in UTC (TradingView `{{timenow}}`) — a bar's open time on a higher timeframe would reject every entry |
+| Symbol / strategy conflicts | `FOREX_ALLOW_MULTI_*` | See the table above |
+| Open-position cap | broker-supplied `max_open_orders` | See the table above |
+| Daily-loss kill switch | `KILL_SWITCH_ENABLED`, `KILL_SWITCH_MAX_DAILY_LOSS`, `KILL_SWITCH_MAX_DAILY_LOSS_PERCENT` | Every entry for the rest of the UTC day once equity has fallen far enough below the day's starting equity (see below) |
+
+#### Daily-loss kill switch
+
+The first entry of each UTC day records the account's live equity (balance plus
+floating P/L) as that day's baseline in the `kill_switch_days` table. Every
+later entry compares live equity to it; once the loss reaches
+`KILL_SWITCH_MAX_DAILY_LOSS` (account currency) **or**
+`KILL_SWITCH_MAX_DAILY_LOSS_PERCENT` (of the baseline) — whichever comes first,
+`0` disables that limit — the day is marked tripped, logged at CRITICAL, and
+every further entry that day is rejected without reading equity again. The trip
+survives a restart because it is stored. It **closes nothing**: open positions
+keep their stops, and `TP1`/`TP2`/`SL`/`R_SL`/`FLAT` and ADMIN FLAT still run.
+The next UTC day starts a fresh baseline. When equity cannot be read the check
+lets the entry through with a warning rather than halting trading on a
+transport error. The baseline is taken at the first entry of the day, not at
+midnight, so a loss on positions carried over from the previous day before
+that entry is not counted.
+
+### Exits resolve against their own cycle (`signal_uxid`)
+
+An exit (`TP1`/`TP2`/`SL`/`R_SL`/`FLAT`) whose `signal_uxid` differs from the
+uxid on the tracked row it would close is **refused** (`failed`, "earlier
+cycle"), whatever `FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL` says. Producers send
+one uxid for an entry and all of its exits, so a mismatch is a late exit from a
+cycle that has already ended — acting on it would close the newer position that
+replaced it. The comparison is case-insensitive; when either side has no uxid
+(a row imported as `MANUAL`, a payload without one) the old behaviour applies.
+
 ### Entry Sizing Mode — `USE_ACCOUNT_EQUITY` vs `position.use_equity_sizing`
 
 An entry is sized in one of two ways: **equity sizing** (the worker computes the volume itself from risk % / SL against the account's *real* equity, and the payload's `quantity` is ignored) or **payload quantity** (the volume is `signal.quantity` as sent).

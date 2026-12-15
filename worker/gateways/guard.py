@@ -12,6 +12,7 @@ signal, and (for the exposure cap) the worker's settings.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Optional
 
 from worker.schemas.signal_schema import SignalActionEnum, SignalSchema
@@ -21,6 +22,57 @@ from worker.schemas.signal_schema import SignalActionEnum, SignalSchema
 # StrategySettings.max_entry_drift_r_percent / .max_entry_drift_percent.
 _DEFAULT_DRIFT_R_PERCENT = 50.0
 _DEFAULT_DRIFT_PERCENT = 0.5
+
+
+def missing_sl_rejection(signal: SignalSchema) -> Optional[str]:
+  """Return a reason string when *signal* (a LONG/SHORT entry) carries no usable
+  stop-loss, else ``None``.
+
+  Every entry must reach the platform with a protective stop: without one a
+  position has no loss bound but the account itself, and nothing on the signal
+  path would add one later. A missing, zero or negative ``sl`` is refused
+  outright, whatever the sizing mode — in payload-quantity mode the size is not
+  bounded by a stop distance either.
+  """
+  if signal.sl is not None and signal.sl > 0:
+    return None
+  return (
+    f"{signal.symbol} {signal.action.value} rejected: the signal carries no "
+    f"stop-loss (sl={signal.sl}). Entries without a protective stop are never "
+    f"placed."
+  )
+
+
+def signal_age_rejection(
+  signal: SignalSchema, settings: dict, now: Optional[datetime] = None
+) -> Optional[str]:
+  """Return a reason string when *signal* (a LONG/SHORT entry) is older than
+  ``MAX_SIGNAL_AGE_SECONDS``, else ``None``.
+
+  Age is measured from the payload's own ``timestamp``; one without a zone is
+  read as UTC. The check only means something when the producer stamps the
+  alert's send time in UTC — which is why it is off (0) unless the operator
+  turns it on. A timestamp ahead of *now* (clock skew) counts as age 0, never
+  as a rejection.
+  """
+  try:
+    max_age = float(settings.get("max_signal_age_seconds") or 0)
+  except (TypeError, ValueError):
+    return None
+  if max_age <= 0:
+    return None
+  stamp = signal.timestamp
+  if stamp.tzinfo is None:
+    stamp = stamp.replace(tzinfo=timezone.utc)
+  moment = now or datetime.now(timezone.utc)
+  age = (moment - stamp).total_seconds()
+  if age <= max_age:
+    return None
+  return (
+    f"{signal.symbol} {signal.action.value} rejected: the signal is {age:.0f}s "
+    f"old (timestamp {signal.timestamp.isoformat()}), over the {max_age:g}s "
+    f"MAX_SIGNAL_AGE_SECONDS limit."
+  )
 
 
 def symbol_open_rejection(

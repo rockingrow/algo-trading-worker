@@ -49,6 +49,7 @@ from worker.gateways import guard
 from worker.gateways.admin_commands import AdminCommandsMixin
 from worker.gateways.config import ExecutionConfig
 from worker.gateways.errors import PositionsUnavailableError
+from worker.gateways.kill_switch import DailyLossKillSwitch
 from worker.gateways.market_strategy import MarketStrategyFactory
 from worker.gateways.signal_handler import SignalHandler
 from worker.gateways.system_messages import SystemMessagesMixin
@@ -767,7 +768,10 @@ class BaseSignalProcessor(
     A rejected entry is never sent: it is recorded (status REJECTED), forwarded
     to the broker via CDC on the TRADE subject, and notified.
 
-    Ordered cheapest-first, and by how strict the rule is:
+    Ordered cheapest-first, and by how strict the rule is. Two payload-only
+    checks run before all of them: an entry without a stop-loss, and one older
+    than MAX_SIGNAL_AGE_SECONDS, are refused without any lookup. The daily-loss
+    kill switch runs just before staleness: it may need an account read.
 
     1. **One open order per symbol** — the strictest rule, so it answers first.
        While any order is live on the symbol no new entry is placed, unless the
@@ -784,6 +788,15 @@ class BaseSignalProcessor(
        round-trip), so it runs last: no reason to pay for one on an entry the
        two DB-only guards above already rejected.
     """
+    # Payload-only checks first: no database or platform round trip.
+    reason = guard.missing_sl_rejection(signal)
+    if reason is not None:
+      return reason
+
+    reason = guard.signal_age_rejection(signal, self.settings)
+    if reason is not None:
+      return reason
+
     market = getattr(self.handler, "strategy", None)
     allow_multi_strategy = bool(
       getattr(market, "allows_multi_strategy_per_symbol", False)
@@ -809,9 +822,34 @@ class BaseSignalProcessor(
     if reason is not None:
       return reason
 
+    reason = self._kill_switch_rejection()
+    if reason is not None:
+      return reason
+
     return guard.stale_signal_rejection(
       signal, self._entry_quote(signal), self.settings
     )
+
+  def _kill_switch_rejection(self) -> Optional[str]:
+    """The daily-loss kill switch's verdict (see :mod:`worker.gateways.kill_switch`).
+
+    Built on first use so a worker with the switch off never touches its table,
+    and re-read from ``self.settings`` each time like every other guard.
+    """
+    if not self.settings.get("kill_switch_enabled"):
+      return None
+    switch = DailyLossKillSwitch(self.ctx.db_service.kill_switch, self.settings)
+    return switch.rejection(self._account_equity)
+
+  def _account_equity(self) -> Optional[float]:
+    reader = getattr(self.executor, "account_equity", None)
+    if reader is None:
+      return None
+    try:
+      return reader()
+    except Exception:
+      log.exception("[%s Process] Could not read account equity", self.name)
+      return None
 
   def _entry_quote(self, signal: SignalSchema) -> Optional[float]:
     """Live price the entry would fill at, or ``None`` when it can't be read.

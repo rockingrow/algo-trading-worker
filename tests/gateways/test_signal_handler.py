@@ -475,16 +475,65 @@ def test_flat_closes_only_the_position_of_the_signal_that_sent_it():
   assert res["source_ticket"] == "11"
 
 
-def test_uxid_is_ignored_when_the_market_does_not_allow_multi_positions():
-  """The toggle off keeps the (strategy, symbol) key, uxid or no uxid."""
+def test_exit_of_an_earlier_cycle_does_not_close_the_new_position():
+  """One position per (strategy, symbol): the row is found without the uxid,
+  but a late exit whose uxid differs from the tracked row's belongs to an
+  earlier cycle and must not close the position the next cycle opened."""
   strat = FakeStrategy(open_positions=[SimpleNamespace(ticket=11)])
   store = FakeStore(positions=[_row("11", "uxid-A")])
   handler = SignalHandler(strat, store)
 
   res = handler.handle(make_signal(SignalActionEnum.TP2, signal_uxid="uxid-B"))
 
+  assert res["success"] is False
+  assert "earlier cycle" in res["comment"]
+  assert strat.calls == []
+
+
+def test_tp1_of_an_earlier_cycle_does_not_touch_the_new_position():
+  strat = FakeStrategy(open_positions=[SimpleNamespace(ticket=11)])
+  store = FakeStore(positions=[_row("11", "uxid-A")])
+  handler = SignalHandler(strat, store)
+
+  res = handler.handle(make_signal(SignalActionEnum.TP1, signal_uxid="uxid-B"))
+
+  assert res["success"] is False
+  assert strat.calls == []
+
+
+def test_flat_of_an_earlier_cycle_closes_nothing():
+  strat = FakeStrategy(open_positions=[SimpleNamespace(ticket=11)])
+  store = FakeStore(positions=[_row("11", "uxid-A")])
+  handler = SignalHandler(strat, store)
+
+  res = handler.handle(make_signal(SignalActionEnum.FLAT, signal_uxid="uxid-B"))
+
+  assert res["success"] is False
+  assert not any(c.startswith("close_all") for c in strat.calls)
+  assert store.status_updates == []
+
+
+def test_exit_of_the_same_cycle_closes_without_multi_positions():
+  strat = FakeStrategy(open_positions=[SimpleNamespace(ticket=11)])
+  store = FakeStore(positions=[_row("11", "UXID-A")])
+  handler = SignalHandler(strat, store)
+
+  # Compared case-insensitively, like the broker normalises it.
+  res = handler.handle(make_signal(SignalActionEnum.TP2, signal_uxid="uxid-a"))
+
   assert res["success"] is True
   assert "full_close" in strat.calls
+
+
+def test_exit_against_a_row_without_uxid_keeps_the_old_behaviour():
+  """A legacy row, or one the reconciler imported, has no uxid to compare."""
+  strat = FakeStrategy(open_positions=[SimpleNamespace(ticket=11)])
+  store = FakeStore(positions=[_row("11", None)])
+  handler = SignalHandler(strat, store)
+
+  res = handler.handle(make_signal(SignalActionEnum.TP2, signal_uxid="uxid-B"))
+
+  assert res["success"] is True
 
 
 def test_flat_for_an_unknown_uxid_closes_nothing():

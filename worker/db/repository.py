@@ -1090,3 +1090,53 @@ class NotificationCycleRepository(_SqliteRepository):
         conn.commit()
     except Exception as exc:
       logger.error("clear_cycle_message_id failed (id=%s): %s", chat_row_id, exc)
+
+
+class KillSwitchRepository(_SqliteRepository):
+  """Per-UTC-day state of the daily-loss kill switch (``kill_switch_days``)."""
+
+  @staticmethod
+  def _row(cursor, row) -> Optional[dict]:
+    if row is None:
+      return None
+    return {col[0]: row[i] for i, col in enumerate(cursor.description)}
+
+  def get_day(self, day: str) -> Optional[dict]:
+    """The row for *day* (``YYYY-MM-DD``), or ``None`` when it has none yet."""
+    with self._connect() as conn:
+      cursor = conn.execute(
+        "SELECT day, start_equity, tripped_at, tripped_equity, tripped_reason "
+        "FROM kill_switch_days WHERE day = ?",
+        (day,),
+      )
+      return self._row(cursor, cursor.fetchone())
+
+  def ensure_baseline(self, day: str, equity: float) -> dict:
+    """Record *equity* as *day*'s baseline unless one exists; return the row.
+
+    ``INSERT OR IGNORE`` so a baseline, once written, is never moved: a later
+    and lower equity must count as a loss, not become the new starting point.
+    """
+    with self._connect() as conn:
+      conn.execute(
+        "INSERT OR IGNORE INTO kill_switch_days (day, start_equity) VALUES (?, ?)",
+        (day, float(equity)),
+      )
+      conn.commit()
+      cursor = conn.execute(
+        "SELECT day, start_equity, tripped_at, tripped_equity, tripped_reason "
+        "FROM kill_switch_days WHERE day = ?",
+        (day,),
+      )
+      return self._row(cursor, cursor.fetchone())
+
+  def mark_tripped(self, day: str, equity: float, reason: str) -> None:
+    """Stamp *day* as tripped. The first trip wins; a later call is a no-op."""
+    with self._connect() as conn:
+      conn.execute(
+        "UPDATE kill_switch_days SET tripped_at = CURRENT_TIMESTAMP, "
+        "tripped_equity = ?, tripped_reason = ? "
+        "WHERE day = ? AND tripped_at IS NULL",
+        (float(equity), reason, day),
+      )
+      conn.commit()
