@@ -16,6 +16,7 @@ CRYPTO path never initializes any Forex dependency.
 
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Any, Dict, Optional
 
@@ -48,6 +49,27 @@ _EXCHANGE_CLOSE_STATUS = {
   ExchangeCloseReason.LIQUIDATION: PositionStatusEnum.FORCED_CLOSED,
   ExchangeCloseReason.MANUAL: PositionStatusEnum.TERMINAL_CLOSED,
 }
+
+
+def _exchange_close_status(
+  reason: ExchangeCloseReason, row: Dict[str, Any]
+) -> PositionStatusEnum:
+  """The DB status for an exchange-triggered close of *row*.
+
+  A resting take-profit is the entry's ``tp`` on a single-target trade and its
+  ``tp2`` otherwise, so the fill is booked under the action that names it: ``TP``
+  when the stored entry signal carried ``tp``, ``TP2`` when it did not.
+  """
+  status = _EXCHANGE_CLOSE_STATUS.get(reason, PositionStatusEnum.TERMINAL_CLOSED)
+  if status is not PositionStatusEnum.TP2:
+    return status
+  try:
+    entry = json.loads(row.get("gateway_message") or "{}")
+  except (TypeError, ValueError):
+    return status
+  if isinstance(entry, dict) and entry.get("tp") is not None:
+    return PositionStatusEnum.TP
+  return status
 
 
 class CryptoSignalProcessor(BaseSignalProcessor):
@@ -247,9 +269,6 @@ class CryptoSignalProcessor(BaseSignalProcessor):
   # ── Exchange-triggered close handler (from the user data stream) ──────── #
 
   def _on_exchange_close(self, event: ExchangeCloseEvent) -> None:
-    status = _EXCHANGE_CLOSE_STATUS.get(
-      event.reason, PositionStatusEnum.TERMINAL_CLOSED
-    )
     log.info(
       "[Crypto Event] Exchange close | symbol=%s reason=%s price=%s",
       event.symbol,
@@ -303,7 +322,7 @@ class CryptoSignalProcessor(BaseSignalProcessor):
       )
       self.ctx.db_service.update_position_status(
         ref_source_id=row["ref_source_id"],
-        status=status,
+        status=_exchange_close_status(event.reason, row),
         ref_id=event.order_id,
         closed_price=event.close_price,
         gateway_return_code=0,

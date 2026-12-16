@@ -34,6 +34,8 @@ LONG = _e.emojize(":green_square:")  # 🟩
 SHORT = _e.emojize(":red_square:")  # 🟥
 TP1 = _e.emojize(":bullseye:")  # 🎯
 TP2 = _e.emojize(":rocket:")  # 🚀
+# A single-target trade's one target: the same full exit as TP2, the same glyph.
+TP = _e.emojize(":rocket:")  # 🚀
 STOP_LOSS = _e.emojize(":hollow_red_circle:")  # ⭕
 FLAT = _e.emojize(":white_flag:")  # 🏳️
 SIGNAL = _e.emojize(":satellite_antenna:")  # 📡

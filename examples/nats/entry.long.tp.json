@@ -1,0 +1,14 @@
+{
+  "strategy": "MT5_GOLD_STOCH_RSI_M15_V1",
+  "signal_id": "c41f0b7e-2a53-4d0e-9b8f-5e1c2d3a4b61",
+  "signal_uxid": "A73D19C4E08B5F21",
+  "timestamp": "2026-04-10T22:55:00Z",
+  "action": "LONG",
+  "symbol": "XAUUSD",
+  "price": 4858.50,
+  "quantity": 6.0000,
+  "sl": 4850.00,
+  "tp": 4870.00,
+  "is_running": true,
+  "risk_percent": 3.0
+}

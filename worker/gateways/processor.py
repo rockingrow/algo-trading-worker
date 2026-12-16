@@ -349,13 +349,15 @@ class BaseSignalProcessor(
     # traceability.
     if signal.is_scale_position:
       log.info(
-        "[%s Process] Scale-in position | %s | scaling=%s | sl=%s tp1=%s tp2=%s qty=%s",
+        "[%s Process] Scale-in position | %s | scaling=%s | sl=%s tp1=%s tp2=%s "
+        "tp=%s qty=%s",
         self.name,
         signal.symbol,
         signal.scaling,
         signal.sl,
         signal.tp1,
         signal.tp2,
+        signal.tp,
         signal.quantity,
       )
 
@@ -620,7 +622,7 @@ class BaseSignalProcessor(
       # they fall back to the signal's.
       "sl": result.get("sl") or getattr(signal, "sl", None),
       # tp1 is the signal's *partial-close* target and is deliberately not
-      # overwritten by result["tp"] — that is the full-exit level (tp2) resting
+      # overwritten by result["tp"] — that is the full-exit level (tp, else tp2) resting
       # on the broker, a different concept that this column does not track.
       "tp1": getattr(signal, "tp1", None),
       "gateway_return_code": result.get("retcode", -1),
@@ -914,6 +916,7 @@ class BaseSignalProcessor(
         sl=signal.sl,
         tp1=signal.tp1,
         tp2=signal.tp2,
+        tp=signal.tp,
         gateway_return_code=-1,
         reason=reason,
       ),

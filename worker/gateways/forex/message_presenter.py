@@ -143,7 +143,7 @@ class ForexMessagePresenter(BaseMessagePresenter):
     lines = ""
     for label, placed, requested in (
       ("SL", result.get("sl"), signal.sl),
-      ("TP", result.get("tp"), signal.tp2),
+      ("TP", result.get("tp"), signal.take_profit),
     ):
       if placed is None:
         # No such stop on the position. Worth saying only when one was asked for
@@ -173,6 +173,8 @@ class ForexMessagePresenter(BaseMessagePresenter):
       lines += f"TP1: <b>{signal.tp1}</b>\n"
     if signal.tp2 is not None:
       lines += f"TP2: <b>{signal.tp2}</b>\n"
+    if signal.tp is not None:
+      lines += f"TP: <b>{signal.tp}</b>\n"
     if signal.sl is not None:
       lines += f"SL: <b>{signal.sl}</b>\n"
     return lines

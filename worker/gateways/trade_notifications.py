@@ -33,6 +33,7 @@ _CYCLE_EXIT_ACTIONS = frozenset(
   {
     SignalActionEnum.TP1,
     SignalActionEnum.TP2,
+    SignalActionEnum.TP,
     SignalActionEnum.SL,
     SignalActionEnum.R_SL,
     SignalActionEnum.FLAT,
@@ -44,6 +45,7 @@ _CYCLE_EXIT_ACTIONS = frozenset(
 _CLOSE_STATUS_MAP: Dict[str, PositionStatusEnum] = {
   "TP1": PositionStatusEnum.TP1,
   "TP2": PositionStatusEnum.TP2,
+  "TP": PositionStatusEnum.TP,
   "SL": PositionStatusEnum.SL,
   "R_SL": PositionStatusEnum.R_SL,
   "FLAT": PositionStatusEnum.FLATTED,
@@ -133,6 +135,7 @@ class TradeNotificationsMixin:
       sl=signal.sl,
       tp1=signal.tp1,
       tp2=signal.tp2,
+      tp=signal.tp,
       risk_percent=risk_info[0] if risk_info else None,
       risk_custom=bool(risk_info[1]) if risk_info else False,
       auto_volume=not self.config.uses_payload_quantity(

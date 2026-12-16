@@ -332,6 +332,25 @@ def test_open_position_places_tp_from_signal_tp2(config):
   assert res["tp_update"]["success"] is True
 
 
+def test_open_position_places_tp_from_a_single_target_entry(config):
+  """A single-target entry rests its ``tp`` as the take-profit order."""
+  gw = FakeGateway()
+  ex = CryptoExecutor(gw, config)
+  res = ex.open_position(
+    make_signal(
+      SignalActionEnum.LONG,
+      symbol="BTCUSD",
+      sl=29000.0,
+      tp1=None,
+      tp2=None,
+      tp=31000.0,
+    )
+  )
+  assert res["success"] is True
+  assert gw.takes == [("BTCUSDT", "LONG", 31000.0, 0.02)]
+  assert res["tp"] == 31000.0
+
+
 def test_open_position_no_tp_when_signal_has_no_tp2(config):
   """No TP2 in the signal → no take-profit order placed (SL still set)."""
   gw = FakeGateway()
@@ -385,6 +404,20 @@ def test_update_sl_replaces_tp2_from_persisted_entry_signal(config):
   assert gw.cancelled == ["BTCUSDT"]  # old SL + old TP cleared
   assert gw.stops[0][2] == 30000.0  # breakeven stop re-placed
   assert gw.takes == [("BTCUSDT", "LONG", 31000.0, 0.02)]  # TP2 re-established
+
+
+def test_update_sl_replaces_a_single_target_tp_from_the_entry_signal(config):
+  """The entry's ``tp`` is re-established like a TP2 when the stop moves."""
+  import json
+
+  gw = FakeGateway(positions=[_long_pos()])
+  db = _FakeDB([{"gateway_message": json.dumps({"tp": 31500.0, "tp2": None})}])
+  ex = CryptoExecutor(gw, config, db=db)
+  res = ex.update_position_sl(
+    "BTCUSD", new_sl=30000.0, position_ticket=7, strategy="strat-1"
+  )
+  assert res["success"] is True
+  assert gw.takes == [("BTCUSDT", "LONG", 31500.0, 0.02)]
 
 
 def test_update_sl_no_tp_replace_when_unavailable(config):

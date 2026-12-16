@@ -151,6 +151,18 @@ def test_result_reports_the_stops_actually_placed(config):
   assert res["tp"] == 2000.11, "widened target, not the signal's 2000.05"
 
 
+def test_single_target_entry_rests_tp_as_the_take_profit(config):
+  # A single-target entry names its one target ``tp`` and carries no tp1/tp2;
+  # that level is what rests on the MT5 order.
+  ex = _executor(config)
+  res = ex.open_position(
+    make_signal(SignalActionEnum.LONG, sl=1990.0, tp1=None, tp2=None, tp=2050.0)
+  )
+
+  assert res["success"] is True
+  assert ex._gateway.placed[0]["tp"] == 2050.0
+
+
 # ── Live entry quote (feeds the staleness guard) ───────────────────────────── #
 
 

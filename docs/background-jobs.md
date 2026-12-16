@@ -149,7 +149,7 @@ A row is marked `PUBLISHED` only once the NATS server has **confirmed** the even
 | `market` | `MARKET_TYPE` from settings (e.g. `forex`, `crypto`) |
 | `gateway` | Gateway/platform name (e.g. `MT5`, `BINANCE`) — sent alongside `account_id` because the raw account id is not unique on its own (it can collide across markets/gateways) |
 | `account_balance` / `account_leverage` | Snapshot from the gateway's account (`account_info_fn`) at poll time (CRYPTO reports balance only; leverage is `null`) |
-| `signal_id`, `sl`, `tp1`, `tp2`, `risk_percent`, `magic` | Extracted from the original signal JSON stored in `positions.gateway_message` |
+| `signal_id`, `sl`, `tp1`, `tp2`, `tp`, `risk_percent`, `magic` | Extracted from the original signal JSON stored in `positions.gateway_message` |
 
 The Broker handler is expected to be idempotent (upsert by `market + gateway + account_id + ticket`), so at-least-once delivery is safe even if the worker restarts mid-publish. An event buffered but not confirmed before a reconnect can arrive twice, which the upsert absorbs.
 

@@ -43,6 +43,7 @@ _STATUS_ICONS = {
   CycleStatusEnum.OPENED: icons.CYCLE_OPENED,
   CycleStatusEnum.TP1: icons.CYCLE_OPENED,
   CycleStatusEnum.TP2: icons.CYCLE_CLOSED,
+  CycleStatusEnum.TP: icons.CYCLE_CLOSED,
   CycleStatusEnum.SL: icons.CYCLE_CLOSED,
   CycleStatusEnum.R_SL: icons.CYCLE_CLOSED,
   CycleStatusEnum.FLATTED: icons.CYCLE_CLOSED,
@@ -58,6 +59,7 @@ _ACTION_ICONS = {
   SignalActionEnum.SHORT: icons.SHORT,
   SignalActionEnum.TP1: icons.TP1,
   SignalActionEnum.TP2: icons.TP2,
+  SignalActionEnum.TP: icons.TP,
   SignalActionEnum.SL: icons.STOP_LOSS,
   SignalActionEnum.R_SL: icons.SHIELD,
   SignalActionEnum.FLAT: icons.FLAT,
@@ -100,6 +102,7 @@ _EXIT_ACTIONS = frozenset(
   {
     SignalActionEnum.TP1,
     SignalActionEnum.TP2,
+    SignalActionEnum.TP,
     SignalActionEnum.SL,
     SignalActionEnum.R_SL,
     SignalActionEnum.FLAT,
@@ -281,7 +284,7 @@ def _position_box(
 
   levels = [
     f"{name}: {_num(entry.get(key))}"
-    for name, key in (("SL", "sl"), ("TP1", "tp1"), ("TP2", "tp2"))
+    for name, key in (("SL", "sl"), ("TP", "tp"), ("TP1", "tp1"), ("TP2", "tp2"))
     if entry.get(key) is not None
   ]
   if levels:

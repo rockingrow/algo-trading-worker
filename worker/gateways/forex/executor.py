@@ -229,8 +229,10 @@ class ForexExecutor:
     # risk_cash is spread over the real SL distance, so sizing on the signal's
     # (narrower) stop and then submitting the widened one silently makes the
     # position risk more than RISK_PERCENTAGE of capital.
+    # One take-profit rests on the order: ``tp`` on a single-target entry, else
+    # ``tp2``. ``tp1`` never rests — it runs as a partial close on a TP1 signal.
     sl, tp = self._stop_validator.validate_stops(
-      spec, side, tick, signal.sl, signal.tp2
+      spec, side, tick, signal.sl, signal.take_profit
     )
 
     requested_volume = self._resolve_entry_volume(signal, spec, price, sl)
@@ -497,7 +499,7 @@ class ForexExecutor:
       return self._ticket_not_found("update_sl", symbol, position_ticket)
     return self._gateway.modify_sl(pos, new_sl)
 
-  # ── TP2 / SL / R_SL: full close ───────────────────────────────────────── #
+  # ── TP2 / TP / SL / R_SL: full close ──────────────────────────────────── #
 
   def close_all_positions(
     self,
