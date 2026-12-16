@@ -8,13 +8,21 @@ snapshot taken when the job was built.
 
 import threading
 
+import pytest
+
 from worker.gateways.forex.executor import ForexExecutor
 from worker.gateways.forex.mt5.close_detector import (
   TerminalClosedEvent,
   TerminalCloseReason,
 )
 from worker.jobs import mt5_event_job
-from worker.jobs.mt5_event_job import MT5EventJob
+from worker.jobs.mt5_event_job import (
+  MT5EventJob,
+  entry_is_single_target,
+  stopped_at_entry,
+  terminal_close_status,
+)
+from worker.schemas.position_schema import PositionStatusEnum
 from worker.settings import MT5_HEALTH_INTERVAL_WEEKEND
 
 
@@ -60,14 +68,22 @@ def _job(magics, *, connected=True, db=None, notifier=None):
   )
 
 
-def _event(ticket="555", *, sl=1890.0, tp=1950.0, profit=None):
+def _event(
+  ticket="555",
+  *,
+  sl=1890.0,
+  tp=1950.0,
+  profit=None,
+  reason=TerminalCloseReason.MANUAL,
+  close_price=1920.123456,
+):
   return TerminalClosedEvent(
     source_ticket=ticket,
     deal_ticket=f"d{ticket}",
     symbol="XAUUSDm",
-    close_reason=TerminalCloseReason.MANUAL,
+    close_reason=reason,
     deal_reason=0,
-    close_price=1920.123456,
+    close_price=close_price,
     close_volume=0.01,
     close_time=None,
     entry_price=1900.0,
@@ -284,3 +300,165 @@ def test_terminal_close_without_a_pnl_reports_it_as_unknown():
   job._handle(_event("555"))
 
   assert "PnL: <b>n/a</b>" in notifier.sent[0]
+
+
+# ── status recorded for a terminal close ────────────────────────────────────── #
+#
+# The broker shows any status other than TP2 / SL / R_SL as FLAT once the last
+# account leaves a cycle, so a stop or target hit on MT5 must be recorded as the
+# action it was — not as TERMINAL_CLOSED, which read as a FLAT nobody sent.
+
+
+# A long entered at 1900 with its original stop at 1890: after a TP1 with the
+# break-even move on, the stop rests at 1900 instead.
+_ENTRY = 1900.0
+_ORIGINAL_SL = 1890.0
+_AT_ENTRY = 1899.8  # a break-even stop, filled a little worse than the entry
+_AT_ORIGINAL_SL = 1889.7  # the original stop, filled with some slippage
+
+
+@pytest.mark.parametrize(
+  ("reason", "current_status", "close_price", "expected"),
+  [
+    (TerminalCloseReason.TP, "OPENED", 1950.0, PositionStatusEnum.TP2),
+    (TerminalCloseReason.TP, "TP1", 1950.0, PositionStatusEnum.TP2),
+    (TerminalCloseReason.SL, "OPENED", _AT_ORIGINAL_SL, PositionStatusEnum.SL),
+    (TerminalCloseReason.SL, None, _AT_ORIGINAL_SL, PositionStatusEnum.SL),
+    (TerminalCloseReason.SL, "TP1", _AT_ENTRY, PositionStatusEnum.R_SL),
+    # TP1 with the break-even move off: the original stop is still the one
+    # resting, and hitting it is a stop-loss, not a break-even exit.
+    (TerminalCloseReason.SL, "TP1", _AT_ORIGINAL_SL, PositionStatusEnum.SL),
+    # Before TP1 the stop cannot have moved, wherever the fill lands.
+    (TerminalCloseReason.SL, "OPENED", _AT_ENTRY, PositionStatusEnum.SL),
+    (
+      TerminalCloseReason.STOP_OUT,
+      "TP1",
+      _AT_ENTRY,
+      PositionStatusEnum.TERMINAL_CLOSED,
+    ),
+    (TerminalCloseReason.MANUAL, "OPENED", 1920.0, PositionStatusEnum.TERMINAL_CLOSED),
+  ],
+)
+def test_terminal_close_status_names_what_happened(
+  reason, current_status, close_price, expected
+):
+  status = terminal_close_status(
+    reason,
+    current_status,
+    close_price=close_price,
+    entry_price=_ENTRY,
+    original_sl=_ORIGINAL_SL,
+  )
+
+  assert status is expected
+
+
+@pytest.mark.parametrize(
+  ("gateway_message", "expected"),
+  [
+    ('{"tp": 1950.0}', True),
+    ('{"tp": 1950.0, "tp2": null}', True),
+    ('{"tp1": 1930.0, "tp2": 1950.0}', False),
+    ('{"tp": 1950.0, "tp2": 1960.0}', False),  # both shapes: tp2 is what rested
+    ('{"tp": null, "tp2": null}', False),
+    ("not json", False),
+    ("", False),
+    (None, False),
+  ],
+)
+def test_a_single_target_entry_is_read_off_its_stored_signal(gateway_message, expected):
+  assert entry_is_single_target({"gateway_message": gateway_message}) is expected
+
+
+def test_a_single_target_entrys_take_profit_fill_is_booked_as_tp():
+  # The level resting on the order was the entry's own `tp`, so the fill is the
+  # one target of the trade — TP, as the CRYPTO path books it too.
+  db = _FakeDb(
+    position={
+      "strategy": "strat-a",
+      "status": "OPENED",
+      "gateway_message": '{"tp": 1950.0}',
+    }
+  )
+  job = _job({101}, db=db)
+
+  job._handle(_event("555", reason=TerminalCloseReason.TP, close_price=1950.0))
+
+  assert db.statuses == [("555", PositionStatusEnum.TP)]
+
+
+def test_a_short_break_even_stop_is_told_apart_from_its_original_stop():
+  # Mirror of the long case: a short's stops sit above the entry.
+  assert stopped_at_entry(4300.2, entry_price=4300.0, original_sl=4320.0)
+  assert not stopped_at_entry(4320.4, entry_price=4300.0, original_sl=4320.0)
+
+
+@pytest.mark.parametrize(
+  ("close_price", "entry_price", "original_sl"),
+  [
+    (None, _ENTRY, _ORIGINAL_SL),  # no fill price
+    (_AT_ENTRY, 0.0, _ORIGINAL_SL),  # opening deal missing from history
+    (_AT_ENTRY, None, _ORIGINAL_SL),
+    (_AT_ENTRY, _ENTRY, None),  # opening order missing: original stop unknown
+    (_ENTRY, _ENTRY, _ENTRY),  # both levels the same: nothing to tell apart
+  ],
+)
+def test_without_evidence_a_tp1_stop_stays_a_stop_loss(
+  close_price, entry_price, original_sl
+):
+  assert not stopped_at_entry(close_price, entry_price, original_sl)
+  status = terminal_close_status(
+    TerminalCloseReason.SL,
+    "TP1",
+    close_price=close_price,
+    entry_price=entry_price,
+    original_sl=original_sl,
+  )
+  assert status is PositionStatusEnum.SL
+
+
+@pytest.mark.parametrize(
+  ("reason", "row_status", "close_price", "expected"),
+  [
+    (TerminalCloseReason.SL, "OPENED", _AT_ORIGINAL_SL, PositionStatusEnum.SL),
+    (TerminalCloseReason.SL, "TP1", _AT_ENTRY, PositionStatusEnum.R_SL),
+    (TerminalCloseReason.SL, "TP1", _AT_ORIGINAL_SL, PositionStatusEnum.SL),
+    (TerminalCloseReason.TP, "OPENED", 1950.0, PositionStatusEnum.TP2),
+    (TerminalCloseReason.MANUAL, "OPENED", 1920.0, PositionStatusEnum.TERMINAL_CLOSED),
+  ],
+)
+def test_handle_writes_the_status_of_the_close(
+  reason, row_status, close_price, expected
+):
+  # _event() carries the entry (1900) and the opening order's stop (1890).
+  db = _FakeDb(position={"strategy": "strat-a", "status": row_status})
+  job = _job({101}, db=db)
+
+  job._handle(_event("555", reason=reason, close_price=close_price))
+
+  assert db.statuses == [("555", expected)]
+
+
+def test_handle_keeps_the_reason_in_the_comment_and_the_log_action():
+  # The status now carries the action; the comment and the position_logs row
+  # still say it came from the terminal, and why.
+  logged = []
+
+  class _RecordingDb(_FakeDb):
+    def log_position(self, **kwargs):
+      logged.append(kwargs)
+
+    def update_position_status(self, ref_source_id, status, **kwargs):
+      super().update_position_status(ref_source_id, status, **kwargs)
+      logged.append(kwargs)
+
+  db = _RecordingDb(position={"strategy": "strat-a", "status": "OPENED"})
+  job = _job({101}, db=db)
+
+  job._handle(_event("555", reason=TerminalCloseReason.SL))
+
+  log_row, status_update = logged
+  assert log_row["action"] == "SL"
+  assert log_row["author"] == "terminal"
+  assert log_row["comment"] == "Terminal close [SL]"
+  assert status_update["comment"] == "Terminal close [SL]"

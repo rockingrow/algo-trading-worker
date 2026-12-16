@@ -28,7 +28,7 @@ Every 5 seconds the job calls `scan_terminal_closed_positions()` (`worker/gatewa
 On each event the job then:
 
 - **4.1** Sends a Telegram notification with full position and account context.
-- **4.2** Writes a row to `position_logs` with `author = 'terminal'` (vs `'broker'` for NATS-triggered rows) and updates `positions.status → TERMINAL_CLOSED`. `PositionCDC` then picks up the pending row and publishes a `TRADE` event to the Broker via NATS.
+- **4.2** Writes a row to `position_logs` with `author = 'terminal'` (vs `'broker'` for NATS-triggered rows), `action` = the close reason, and updates `positions.status` to the action the close amounts to (`terminal_close_status`): `TP` → `TP2`, or `TP` when the stored entry signal carried `tp` and no `tp2` (`entry_is_single_target`, the level the order actually rested); `SL` → `SL`, or `R_SL` when the row had already taken `TP1` **and** the stop that filled was the break-even one; `STOP_OUT` / `MANUAL` → `TERMINAL_CLOSED`. Whether the stop had moved is read off the fill (`stopped_at_entry`): after `TP1` it rests either at the entry (break-even move on) or at the original `sl` (move off), nothing on the row or in MT5's history records which, and the fill lands next to the level that triggered. Without the entry, the original `sl` or the fill price the stop is reported as `SL`. The comment keeps `Terminal close [<reason>]`. `PositionCDC` then picks up the pending row and publishes a `TRADE` event to the Broker via NATS. The status is what the broker shows as the trade's last action — and any status other than `TP2` / `SL` / `R_SL` closes its broadcast cycle as `FLAT` — which is why a stop or target hit is not recorded as `TERMINAL_CLOSED`. The CRYPTO exchange-close path maps its take-profit and stop fills to `TP2` and `SL` too.
 
 ### Resilience during MT5 reconnect
 
@@ -94,7 +94,7 @@ Connectivity — not `is_market_closed()` — is the gate. Scans used to be skip
 
 ### Missed-close handling (`ForexSignalProcessor._on_missed_close`)
 
-The exact close reason/price is unknown (the deal-history event is what carries those), so the row is marked `TERMINAL_CLOSED` — the same status `MT5EventJob` uses for a platform-side close — with a best-effort mid price (`gateway.get_tick`), an author-`terminal` `position_logs` row, and a comment flagging it as reconciled. `PositionCDC` then publishes the status downstream as usual, and a `Position Reconciled — Closed on Broker` Telegram notification is sent.
+The exact close reason/price is unknown (the deal-history event is what carries those), so the row is marked `TERMINAL_CLOSED` — the status `MT5EventJob` uses for a platform-side close that is no strategy action — with a best-effort mid price (`gateway.get_tick`), an author-`terminal` `position_logs` row, and a comment flagging it as reconciled. `PositionCDC` then publishes the status downstream as usual, and a `Position Reconciled — Closed on Broker` Telegram notification is sent.
 
 ## CryptoReconcileJob — Missed-Fill & Manual-Position Reconciliation (`worker/gateways/crypto/reconcile_job.py`)
 
