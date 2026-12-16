@@ -55,7 +55,7 @@ OPENED ──► TP                         (single-target trade: its one take-p
 OPENED ──► TP1 ──► TP2
        │         └──► SL
        │         └──► R_SL
-       │         └──► TERMINAL_CLOSED  (MT5EventJob: SL/TP/Stop-Out fired server-side)
+       │         └──► TERMINAL_CLOSED  (stop-out / manual close on the platform, or reconciled)
        │         └──► FORCED_CLOSED    (new entry signal arrived while position open)
        └──► FLATTED                    (FLAT signal)
 ```
@@ -64,11 +64,11 @@ OPENED ──► TP1 ──► TP2
 | --- | --- | --- |
 | `OPENED` | Entry signal (or `CryptoReconcileJob` manual-position import, `strategy=MANUAL`) | Position is live |
 | `TP1` | TP1 signal | Partially closed; runner is still active |
-| `TP2` | TP2 signal; a Binance take-profit fill on a split entry | Fully closed at take-profit 2 |
-| `TP` | TP signal; a Binance take-profit fill on an entry that carried `tp` and no `tp2` | Fully closed at the one target of a single-target trade |
-| `SL` | SL signal | Fully closed at stop-loss (NATS-triggered) |
-| `R_SL` | R_SL signal | Fully closed at revised stop-loss |
-| `TERMINAL_CLOSED` | `MT5EventJob` / exchange event / either market's reconcile job | Broker/exchange closed the position (SL/TP/Stop-Out/manual) before a NATS signal arrived, or the reconciler found the position gone from the broker while the row was still open |
+| `TP2` | TP2 signal, or a platform take-profit fill on a split entry (`MT5EventJob`, exchange event) | Fully closed at take-profit 2 |
+| `TP` | TP signal, or a platform take-profit fill on an entry that carried `tp` and no `tp2` | Fully closed at the one target of a single-target trade |
+| `SL` | SL signal, or the platform's resting stop — on a row still `OPENED`, or at `TP1` when the stop was never moved | Fully closed at stop-loss |
+| `R_SL` | R_SL signal, or the platform's break-even stop on a row already at `TP1` (the fill landed at the entry, not at the original `sl`) | Fully closed at revised stop-loss |
+| `TERMINAL_CLOSED` | `MT5EventJob` / exchange event / either market's reconcile job | The platform closed the position for a reason that is no strategy action (MT5 stop-out, a manual close), or the reconciler found the position gone from the broker while the row was still open. A stop or target hit is recorded as `SL` / `R_SL` / `TP2` / `TP` instead — the broker shows any other status as a `FLAT` |
 | `FORCED_CLOSED` | New entry signal / liquidation | Position was force-closed (opposing/same-direction entry, or a crypto liquidation) |
 | `FLATTED` | FLAT signal | Position was closed by an administrative flat command |
 | `REJECTED` | `max_open_orders` / open-order-per-symbol / stale-signal guard | Entry blocked by a worker-side policy before it reached the broker — recorded for audit and forwarded to the broker, but no order was placed |

@@ -214,11 +214,11 @@ gateway — it never opened, and the reason rides in `comment`.
 | `CREATED` | `OPENED` | New position opened on the gateway | [`trade.created.opened.json`](trade.created.opened.json) |
 | `CREATED` | `REJECTED` | Entry blocked by a worker-side policy; never sent to the gateway (reason in `comment`) | [`trade.created.rejected.json`](trade.created.rejected.json) |
 | `UPDATED` | `TP1` | First partial-close target hit | [`trade.updated.tp1.json`](trade.updated.tp1.json) |
-| `UPDATED` | `TP2` | Second (final) close target hit | [`trade.updated.tp2.json`](trade.updated.tp2.json) |
-| `UPDATED` | `TP` | The one target of a single-target trade hit; the event carries `tp` | [`trade.updated.tp.json`](trade.updated.tp.json) |
-| `UPDATED` | `SL` | Stop-loss hit | [`trade.updated.sl.json`](trade.updated.sl.json) |
-| `UPDATED` | `R_SL` | Runner stop-loss (SL moved into profit) hit | [`trade.updated.r_sl.json`](trade.updated.r_sl.json) |
-| `UPDATED` | `TERMINAL_CLOSED` | Closed directly on the terminal/exchange (detected by reconcile) | [`trade.updated.terminal_closed.json`](trade.updated.terminal_closed.json) |
+| `UPDATED` | `TP2` | Second (final) close target hit — by a `TP2` signal or by a platform take-profit fill on a split entry | [`trade.updated.tp2.json`](trade.updated.tp2.json) |
+| `UPDATED` | `TP` | The one target of a single-target trade hit — by a `TP` signal or by a platform take-profit fill on an entry that carried `tp`; the event carries `tp` | [`trade.updated.tp.json`](trade.updated.tp.json) |
+| `UPDATED` | `SL` | Stop-loss hit — by an `SL` signal or by the platform's original resting stop (also after `TP1` when the stop was never moved) | [`trade.updated.sl.json`](trade.updated.sl.json) |
+| `UPDATED` | `R_SL` | Runner stop-loss (SL moved into profit) hit — by an `R_SL` signal or by the platform's break-even stop after `TP1` | [`trade.updated.r_sl.json`](trade.updated.r_sl.json) |
+| `UPDATED` | `TERMINAL_CLOSED` | Closed on the terminal/exchange for a reason that is no strategy action (manual close, MT5 stop-out), or found gone by the reconcile job; the reason is in `comment` | [`trade.updated.terminal_closed.json`](trade.updated.terminal_closed.json) |
 | `UPDATED` | `FORCED_CLOSED` | Force-closed because a protective SL could not be placed | [`trade.updated.forced_closed.json`](trade.updated.forced_closed.json) |
 | `UPDATED` | `FLATTED` | Closed by an `ADMIN` `FLAT` directive | [`trade.updated.flatted.json`](trade.updated.flatted.json) |
 

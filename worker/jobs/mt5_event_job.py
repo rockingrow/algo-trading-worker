@@ -10,8 +10,9 @@ to the broker.
 
 from __future__ import annotations
 
+import json
 import threading
-from typing import Callable, Optional, Set, Union
+from typing import Any, Callable, Dict, Optional, Set, Union
 
 from worker.gateways.forex.mt5.close_detector import (
   TerminalClosedEvent,
@@ -41,6 +42,84 @@ _REASON_ICON = {
 
 #: Rendered in place of a price the platform did not give us.
 _NO_PRICE = "—"
+
+
+def terminal_close_status(
+  reason: TerminalCloseReason,
+  current_status: Optional[str],
+  *,
+  close_price: Optional[float] = None,
+  entry_price: Optional[float] = None,
+  original_sl: Optional[float] = None,
+  single_target: bool = False,
+) -> PositionStatusEnum:
+  """The status a terminal close leaves the row in, named after what happened.
+
+  The broker reads the published ``status`` as the trade's last action and
+  closes the broadcast cycle with it once every account is out — and any status
+  that is not ``TP2`` / ``TP`` / ``SL`` / ``R_SL`` is shown there as ``FLAT``.
+  Recording every terminal close as ``TERMINAL_CLOSED`` therefore told the
+  channel that a stop or a target hit on MT5 was a FLAT nobody sent. The CRYPTO
+  exchange-close path books its take-profit and stop fills the same way
+  (``_exchange_close_status``):
+
+  * a ``TP`` close is the level the entry rested — ``TP`` on a single-target
+    entry (*single_target*), ``TP2`` on a split one;
+  * a stop is ``R_SL`` only when it was the break-even stop a ``TP1`` left
+    behind (:func:`stopped_at_entry`), and ``SL`` otherwise;
+  * a stop-out or a manual close has no strategy action of its own and stays
+    ``TERMINAL_CLOSED``.
+  """
+  if reason is TerminalCloseReason.TP:
+    return PositionStatusEnum.TP if single_target else PositionStatusEnum.TP2
+  if reason is TerminalCloseReason.SL:
+    if current_status == PositionStatusEnum.TP1.value and stopped_at_entry(
+      close_price, entry_price, original_sl
+    ):
+      return PositionStatusEnum.R_SL
+    return PositionStatusEnum.SL
+  return PositionStatusEnum.TERMINAL_CLOSED
+
+
+def stopped_at_entry(
+  close_price: Optional[float],
+  entry_price: Optional[float],
+  original_sl: Optional[float],
+) -> bool:
+  """Whether a stop fill was the break-even stop rather than the original one.
+
+  After ``TP1`` the stop is moved to the position's open price only when the
+  break-even move is on (``TP1_MOVE_SL_TO_BREAKEVEN``, else the TP1 signal's
+  ``move_sl_to_be``, else off), so a row at ``TP1`` can still carry its
+  original stop. Nothing on the row records which, and MT5's history cannot
+  say either: a stop modification creates no order, and the opening order keeps
+  the original ``sl``. The fill can: the stop rests at one of two levels, and
+  the fill lands next to the one that triggered. Without the levels or the fill
+  the answer is no — a stop-loss is never reported as a break-even exit
+  without evidence.
+  """
+  if close_price is None or not entry_price or original_sl is None:
+    return False
+  return abs(close_price - entry_price) < abs(close_price - original_sl)
+
+
+def entry_is_single_target(position: Dict[str, Any]) -> bool:
+  """Whether the row's entry rested one ``tp`` instead of the ``tp1``/``tp2`` pair.
+
+  Read from the entry signal the row stored (``gateway_message``), the same
+  place the CRYPTO path reads it (``_exchange_close_status``), because the
+  take-profit the order carries is ``tp2`` when the entry had one and ``tp``
+  otherwise (``SignalSchema.take_profit``). An unreadable or absent entry
+  signal answers no, which keeps the close on ``TP2``, the status every
+  producer's split entry has always reported.
+  """
+  try:
+    entry = json.loads(position.get("gateway_message") or "{}")
+  except (TypeError, ValueError):
+    return False
+  return (
+    isinstance(entry, dict) and entry.get("tp2") is None and entry.get("tp") is not None
+  )
 
 
 def _fmt_price(value: Optional[float]) -> str:
@@ -233,7 +312,14 @@ class MT5EventJob:
     )
     self._db.update_position_status(
       ref_source_id=event.source_ticket,
-      status=PositionStatusEnum.TERMINAL_CLOSED,
+      status=terminal_close_status(
+        event.close_reason,
+        position.get("status"),
+        close_price=event.close_price,
+        entry_price=event.entry_price,
+        original_sl=event.sl,
+        single_target=entry_is_single_target(position),
+      ),
       ref_id=event.deal_ticket,
       closed_price=event.close_price,
       gateway_return_code=event.deal_reason,
