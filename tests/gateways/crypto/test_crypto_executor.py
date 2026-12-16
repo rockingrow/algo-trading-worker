@@ -420,6 +420,20 @@ def test_update_sl_replaces_a_single_target_tp_from_the_entry_signal(config):
   assert gw.takes == [("BTCUSDT", "LONG", 31500.0, 0.02)]
 
 
+def test_update_sl_re_places_tp2_when_the_entry_carried_both_shapes(config):
+  """TP2 is the level that rested, so it is the level put back."""
+  import json
+
+  gw = FakeGateway(positions=[_long_pos()])
+  db = _FakeDB([{"gateway_message": json.dumps({"tp": 31500.0, "tp2": 31000.0})}])
+  ex = CryptoExecutor(gw, config, db=db)
+  res = ex.update_position_sl(
+    "BTCUSD", new_sl=30000.0, position_ticket=7, strategy="strat-1"
+  )
+  assert res["success"] is True
+  assert gw.takes == [("BTCUSDT", "LONG", 31000.0, 0.02)]
+
+
 def test_update_sl_no_tp_replace_when_unavailable(config):
   """No DB / no recoverable TP2 → breakeven SL still set, no TP re-placed."""
   gw = FakeGateway(positions=[_long_pos()])

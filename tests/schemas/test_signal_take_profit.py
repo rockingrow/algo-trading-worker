@@ -1,8 +1,10 @@
 """Tests for the single-target ``TP`` action and the resting take-profit level.
 
-A single-target entry names its one target ``tp`` and carries no ``tp1``/``tp2``;
-a split entry rests ``tp2``. Either way one level rests on the order, and
-:attr:`SignalSchema.take_profit` is that level.
+A single-target entry names its one target ``tp``; a split entry rests ``tp2``
+and leaves ``tp1`` to a ``TP1`` signal. One level rests on the order, and
+:attr:`SignalSchema.take_profit` is that level: ``tp2`` when the payload carries
+it, ``tp`` otherwise. Nothing upstream refuses a payload naming both shapes, so
+the precedence is pinned here.
 """
 
 import json
@@ -19,8 +21,19 @@ def test_take_profit_is_tp_on_a_single_target_signal():
   assert signal.take_profit == 2050.0
 
 
-def test_take_profit_falls_back_to_tp2():
+def test_take_profit_is_tp2_on_a_split_signal():
   assert make_signal(tp=None, tp2=2040.0).take_profit == 2040.0
+
+
+def test_a_split_pair_outranks_tp_when_a_payload_carries_both():
+  """The pair wins, so a producer sending both rests what it always rested."""
+  signal = make_signal(tp1=2030.0, tp2=2040.0, tp=2050.0)
+  assert signal.take_profit == 2040.0
+
+
+def test_tp_rests_when_the_split_pair_names_no_final_target():
+  """``tp1`` alone leaves nothing to rest, so the single target is used."""
+  assert make_signal(tp1=2030.0, tp2=None, tp=2050.0).take_profit == 2050.0
 
 
 def test_take_profit_is_none_without_a_target():

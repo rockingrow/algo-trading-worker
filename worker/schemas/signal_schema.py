@@ -79,9 +79,9 @@ class SignalSchema(BaseModel):
   sl: Optional[float] = None
   tp1: Optional[float] = None
   tp2: Optional[float] = None
-  # A single-target entry's one take-profit. The broker sends either ``tp`` or the
-  # ``tp1``/``tp2`` pair, never both; either way one level rests on the order —
-  # see :attr:`take_profit`.
+  # A single-target entry's one take-profit, sent instead of the ``tp1``/``tp2``
+  # pair. A payload may carry both shapes — the broker relays what a producer
+  # sends — and the pair then wins; see :attr:`take_profit`.
   tp: Optional[float] = None
   is_running: Optional[bool] = None
   risk_percent: Optional[float] = None
@@ -103,12 +103,15 @@ class SignalSchema(BaseModel):
 
   @property
   def take_profit(self) -> Optional[float]:
-    """The level an entry rests as its take-profit: ``tp``, else ``tp2``.
+    """The level an entry rests as its take-profit: ``tp2``, else ``tp``.
 
-    Only one target can rest on the order. A single-target entry names it ``tp``;
-    a split entry rests ``tp2`` and leaves ``tp1`` to a ``TP1`` signal.
+    Only one target can rest on the order. A split entry rests ``tp2`` and
+    leaves ``tp1`` to a ``TP1`` signal; a single-target entry names its one
+    target ``tp``. The pair wins when a payload carries both, so a producer
+    that sends the split shape keeps resting exactly what it rested before —
+    nothing upstream refuses the mix, and this is where it is resolved.
     """
-    return self.tp if self.tp is not None else self.tp2
+    return self.tp2 if self.tp2 is not None else self.tp
 
   def scale_quantity_factor(self) -> float:
     """Quantity multiplier to apply to a *self-computed* entry volume.

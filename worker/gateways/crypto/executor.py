@@ -533,7 +533,7 @@ class CryptoExecutor:
     return None
 
   def _recover_entry_tp2(self, symbol: str, strategy: Optional[str]) -> Optional[float]:
-    """Recover the original resting target (``tp``, else TP2) from the entry signal.
+    """Recover the original resting target (TP2, else ``tp``) from the entry signal.
 
     The breakeven SL move cancels all resting orders (including the take-profit),
     so re-establishing TP2 needs its price. The active position row stores the
@@ -559,7 +559,8 @@ class CryptoExecutor:
         continue
       try:
         entry = json.loads(raw)
-        target = entry.get("tp") or entry.get("tp2")
+        # Same precedence as SignalSchema.take_profit: the pair wins.
+        target = entry.get("tp2") or entry.get("tp")
       except (TypeError, ValueError, AttributeError):
         continue
       if target:

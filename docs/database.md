@@ -65,7 +65,7 @@ OPENED ──► TP1 ──► TP2
 | `OPENED` | Entry signal (or `CryptoReconcileJob` manual-position import, `strategy=MANUAL`) | Position is live |
 | `TP1` | TP1 signal | Partially closed; runner is still active |
 | `TP2` | TP2 signal; a Binance take-profit fill on a split entry | Fully closed at take-profit 2 |
-| `TP` | TP signal; a Binance take-profit fill on an entry that carried `tp` | Fully closed at the one target of a single-target trade |
+| `TP` | TP signal; a Binance take-profit fill on an entry that carried `tp` and no `tp2` | Fully closed at the one target of a single-target trade |
 | `SL` | SL signal | Fully closed at stop-loss (NATS-triggered) |
 | `R_SL` | R_SL signal | Fully closed at revised stop-loss |
 | `TERMINAL_CLOSED` | `MT5EventJob` / exchange event / either market's reconcile job | Broker/exchange closed the position (SL/TP/Stop-Out/manual) before a NATS signal arrived, or the reconciler found the position gone from the broker while the row was still open |

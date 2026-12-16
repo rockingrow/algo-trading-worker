@@ -46,6 +46,12 @@ def test_exchange_take_profit_on_a_split_entry_stays_tp2():
   assert _exchange_close_status(ExchangeCloseReason.TP, row) is PositionStatusEnum.TP2
 
 
+def test_exchange_take_profit_on_an_entry_carrying_both_shapes_stays_tp2():
+  """TP2 is what rested, so TP2 is what filled — the same precedence as the entry."""
+  row = {"gateway_message": json.dumps({"tp": 31500.0, "tp2": 31000.0})}
+  assert _exchange_close_status(ExchangeCloseReason.TP, row) is PositionStatusEnum.TP2
+
+
 def test_exchange_take_profit_without_a_stored_entry_stays_tp2():
   for row in ({}, {"gateway_message": "not json"}, {"gateway_message": "[]"}):
     status = _exchange_close_status(ExchangeCloseReason.TP, row)

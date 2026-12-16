@@ -56,9 +56,10 @@ def _exchange_close_status(
 ) -> PositionStatusEnum:
   """The DB status for an exchange-triggered close of *row*.
 
-  A resting take-profit is the entry's ``tp`` on a single-target trade and its
-  ``tp2`` otherwise, so the fill is booked under the action that names it: ``TP``
-  when the stored entry signal carried ``tp``, ``TP2`` when it did not.
+  The level that rested is TP2 when the entry carried it and the entry's ``tp``
+  otherwise (``SignalSchema.take_profit``), so the fill is booked under the
+  action that names it: ``TP`` only when the stored entry signal carried ``tp``
+  and no ``tp2``, ``TP2`` in every other case.
   """
   status = _EXCHANGE_CLOSE_STATUS.get(reason, PositionStatusEnum.TERMINAL_CLOSED)
   if status is not PositionStatusEnum.TP2:
@@ -67,7 +68,9 @@ def _exchange_close_status(
     entry = json.loads(row.get("gateway_message") or "{}")
   except (TypeError, ValueError):
     return status
-  if isinstance(entry, dict) and entry.get("tp") is not None:
+  if (
+    isinstance(entry, dict) and entry.get("tp2") is None and entry.get("tp") is not None
+  ):
     return PositionStatusEnum.TP
   return status
 
