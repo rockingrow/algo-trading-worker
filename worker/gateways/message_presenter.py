@@ -32,6 +32,7 @@ _EXIT_ACTIONS = frozenset(
   {
     SignalActionEnum.TP1,
     SignalActionEnum.TP2,
+    SignalActionEnum.TP,
     SignalActionEnum.SL,
     SignalActionEnum.R_SL,
     SignalActionEnum.FLAT,

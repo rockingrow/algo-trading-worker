@@ -303,7 +303,7 @@ class AdminCommandsMixin:
 
     The ADMIN payload is **not** written over the row's ``gateway_message``. That
     column holds the original *entry signal* JSON, and :class:`PositionCDC` parses
-    it for the ``signal_id`` / ``sl`` / ``tp1`` / ``tp2`` the broker needs to match
+    it for the ``signal_id`` / ``sl`` / ``tp1`` / ``tp2`` / ``tp`` the broker needs to match
     the TRADE event back to its own order. Overwriting it with the FLAT payload —
     which carries none of those fields, on the public and private subject alike —
     published an update with ``signal_id=null``, so the broker could not correlate

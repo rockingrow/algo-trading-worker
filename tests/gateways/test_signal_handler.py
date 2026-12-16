@@ -111,6 +111,7 @@ class FakeStore:
     (SignalActionEnum.SHORT, "entry"),
     (SignalActionEnum.TP1, "tp1"),
     (SignalActionEnum.TP2, "full_close"),
+    (SignalActionEnum.TP, "full_close"),
     (SignalActionEnum.SL, "full_close"),
     (SignalActionEnum.R_SL, "full_close"),
     (SignalActionEnum.FLAT, "close_all:FLAT:strat-1"),

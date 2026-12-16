@@ -96,3 +96,12 @@ def test_publishing_resumes_once_nats_confirms_again():
   publisher.fail_from = None
   cdc._poll()
   assert store.marked == [(1, 0)]
+
+
+def test_signal_fields_carry_a_single_target_tp():
+  # The broker needs the entry's resting target to build its Trade row; a
+  # single-target entry names it ``tp``.
+  message = '{"signal_id": "sig-1", "sl": 1990.0, "tp": 2050.0, "tp2": null}'
+  fields = PositionCDC._extract_signal_fields(message)
+  assert fields["tp"] == 2050.0
+  assert "tp2" not in fields

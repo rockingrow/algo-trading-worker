@@ -14,6 +14,8 @@ class PositionStatusEnum(str, Enum):
   OPENED = "OPENED"
   TP1 = "TP1"
   TP2 = "TP2"
+  # Closed by a TP signal: the one target of a single-target trade.
+  TP = "TP"
   SL = "SL"
   R_SL = "R_SL"
   TERMINAL_CLOSED = "TERMINAL_CLOSED"
@@ -76,6 +78,7 @@ class PositionEvent(BaseModel):
   sl: Optional[float] = None
   tp1: Optional[float] = None
   tp2: Optional[float] = None
+  tp: Optional[float] = None
   risk_percent: float = 0.0
 
   # MT5 account snapshot — required to create a Trade record on the broker.

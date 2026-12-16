@@ -179,7 +179,10 @@ class CryptoExecutor:
   def _attach_entry_orders(
     self, symbol: str, action: str, qty: float, signal: SignalSchema, result: dict
   ) -> TradeResult:
-    """Place SL and TP2 resting orders after the entry market order succeeds.
+    """Place SL and take-profit resting orders after the entry market order succeeds.
+
+    The take-profit is the signal's one resting target — ``tp`` on a single-target
+    entry, else ``tp2`` (``tp1`` never rests: it runs on a ``TP1`` signal).
 
     ``result["sl"]`` / ``result["tp"]`` report the stops the position actually
     ends up carrying, matching the forex executor's contract. An exchange takes
@@ -195,11 +198,12 @@ class CryptoExecutor:
         return self._rollback_unprotected_entry(symbol, action, result, sl_res, qty)
       result["sl"] = signal.sl
 
-    if signal.tp2:
-      tp_res = self._gateway.set_take_profit(symbol, action, signal.tp2, qty)
+    take_profit = signal.take_profit
+    if take_profit:
+      tp_res = self._gateway.set_take_profit(symbol, action, take_profit, qty)
       result["tp_update"] = tp_res
       if tp_res.get("success"):
-        result["tp"] = signal.tp2
+        result["tp"] = take_profit
       else:
         logger.warning(
           "[open_position] TP placement failed (%s) for %s — position remains "
@@ -529,7 +533,7 @@ class CryptoExecutor:
     return None
 
   def _recover_entry_tp2(self, symbol: str, strategy: Optional[str]) -> Optional[float]:
-    """Recover the original TP2 target from the persisted entry signal.
+    """Recover the original resting target (TP2, else ``tp``) from the entry signal.
 
     The breakeven SL move cancels all resting orders (including the take-profit),
     so re-establishing TP2 needs its price. The active position row stores the
@@ -554,11 +558,13 @@ class CryptoExecutor:
       if not raw:
         continue
       try:
-        tp2 = json.loads(raw).get("tp2")
-      except (TypeError, ValueError):
+        entry = json.loads(raw)
+        # Same precedence as SignalSchema.take_profit: the pair wins.
+        target = entry.get("tp2") or entry.get("tp")
+      except (TypeError, ValueError, AttributeError):
         continue
-      if tp2:
-        return float(tp2)
+      if target:
+        return float(target)
     return None
 
   # ── Full close ────────────────────────────────────────────────────────── #

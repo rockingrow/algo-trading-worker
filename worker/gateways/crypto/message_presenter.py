@@ -119,6 +119,8 @@ class CryptoMessagePresenter(BaseMessagePresenter):
       lines += f"TP1: <b>{signal.tp1}</b>\n"
     if signal.tp2 is not None:
       lines += f"TP2: <b>{signal.tp2}</b>\n"
+    if signal.tp is not None:
+      lines += f"TP: <b>{signal.tp}</b>\n"
     return lines
 
   @staticmethod

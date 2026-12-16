@@ -49,7 +49,7 @@ class BaseMarketStrategy(ABC):
 
     entry             →  Group 1 (LONG / SHORT — direction encoded in signal.action)
     handle_tp1        →  Group 2 (partial close + breakeven SL)
-    handle_full_close →  Group 3 (TP2 / SL / R_SL / FLAT full exits)
+    handle_full_close →  Group 3 (TP2 / TP / SL / R_SL / FLAT full exits)
 
   Position helpers (get_open_positions, close_all_positions) are used
   by SignalHandler for pre-flight checks and stale cleanup.

@@ -6,7 +6,7 @@ market strategy calls, following the three-group logic defined in logic.md:
 
   Group 1  │ LONG / SHORT  → Open a fresh position (clear any stale one first)
   Group 2  │ TP1           → Partial close + move SL to breakeven (entry price)
-  Group 3  │ TP2 / SL / R_SL / FLAT → Full close using ACTUAL volume (no signal qty)
+  Group 3  │ TP2 / TP / SL / R_SL / FLAT → Full close using ACTUAL volume (no signal qty)
 
 SignalHandler queries SQLite first for exit signals to obtain the tracked
 source_ticket, ensuring DB updates always target the correct record even
@@ -29,6 +29,8 @@ logger = get_logger("worker.gateways.signal_handler")
 # NOT here — it has its own strategy-scoped handler (_handle_flat).
 _FULL_CLOSE_ACTIONS = {
   SignalActionEnum.TP2,
+  # A single-target trade's only exit: closed exactly as TP2 is.
+  SignalActionEnum.TP,
   SignalActionEnum.SL,
   SignalActionEnum.R_SL,
 }
@@ -462,7 +464,7 @@ class SignalHandler:
     return result
 
   # ------------------------------------------------------------------ #
-  #  Group 3 — Full close by ACTUAL volume (TP2 / SL / R_SL / FLAT)    #
+  #  Group 3 — Full close by ACTUAL volume (TP2 / TP / SL / R_SL / FLAT) #
   # ------------------------------------------------------------------ #
 
   def _handle_full_close(self, signal: SignalSchema) -> TradeResult:
@@ -509,7 +511,7 @@ class SignalHandler:
   def _handle_flat(self, signal: SignalSchema) -> TradeResult:
     """FLAT: close all MT5 positions regardless of DB state, then sync DB.
 
-    Unlike TP2/SL/R_SL, FLAT must not be gated on a DB record. When the DB
+    Unlike TP2/TP/SL/R_SL, FLAT must not be gated on a DB record. When the DB
     is out of sync (position exists in MT5 but not in DB), other full-close
     handlers would bail early and leave the position open. FLAT always
     attempts the MT5 close first, then reconciles the DB afterward.
