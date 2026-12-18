@@ -9,10 +9,42 @@ import logging
 import sys
 from pathlib import Path
 
+from worker.redaction import redact
 from worker.settings import settings
 
 LOGS_DIR = Path("logs")
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+class SecretRedactingFilter(logging.Filter):
+  """Replace secrets in a record before any handler can write it out.
+
+  A filter on the *logger* rather than on each handler: it runs once per
+  record, and every destination — console, daily file, the Telegram error
+  handler — then sees the same redacted text, so a new handler cannot be added
+  without the protection.
+
+  The record is rewritten in place, which is why the message is rendered here
+  (``args`` are folded in and dropped) and the traceback is pre-formatted into
+  ``exc_text``: both are what a formatter would otherwise build later, out of
+  reach of any filter. ``exc_info`` is cleared along with it, so no handler can
+  re-render the raw traceback from the live exception.
+  :func:`~worker.redaction.redact` is idempotent, so a record that passes
+  through twice is unharmed.
+  """
+
+  def filter(self, record: logging.LogRecord) -> bool:
+    if record.args:
+      record.msg = record.getMessage()
+      record.args = ()
+    if isinstance(record.msg, str):
+      record.msg = redact(record.msg)
+    if record.exc_info and not record.exc_text:
+      record.exc_text = logging.Formatter().formatException(record.exc_info)
+      record.exc_info = None
+    if record.exc_text:
+      record.exc_text = redact(record.exc_text)
+    return True
 
 
 class DailyFileHandler(logging.FileHandler):
@@ -62,6 +94,7 @@ def get_logger(name: str) -> logging.Logger:
     console_handler.setFormatter(fmt)
     file_handler.setFormatter(fmt)
 
+    logger.addFilter(SecretRedactingFilter())
     logger.addHandler(console_handler)
     logger.addHandler(file_handler)
 
