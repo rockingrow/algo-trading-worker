@@ -75,8 +75,8 @@ Reporting those as plain failures was a guess that cost a position: if the order
 did fill, it is live with no stop the worker placed and no DB row tracking it.
 
 MT5 accepts **no client-side order id**, so there is nothing to look the order
-up by — the `magic` is per-strategy and the comment holds only two characters of
-the `signal_id`. Instead `MT5Gateway` takes a snapshot: the tickets this
+up by — the `magic` is per-strategy and the comment holds only the
+`signal_uxid`. Instead `MT5Gateway` takes a snapshot: the tickets this
 strategy holds on the symbol are read immediately *before* the send, and re-read
 after an unknown outcome on the same budget as the deal lookup (6 attempts,
 0.25 s apart, ~1.25 s).
