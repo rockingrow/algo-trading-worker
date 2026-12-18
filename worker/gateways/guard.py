@@ -217,7 +217,8 @@ def stale_signal_rejection(
   was built on. When the market has already run past the signal's own targets,
   filling it opens a position that is broken from the first tick:
 
-  * **Past TP2** — the position opens *beyond* its take-profit, so it is
+  * **Past its take-profit** (``tp``, else ``tp2`` — the level that rests on
+    the order) — the position opens *beyond* its target, so it is
     instantly in loss by at least the spread with no profit left to capture.
     (Downstream, ``StopValidator`` would silently rewrite the now-unreachable TP
     to just above the entry, hiding the problem rather than surfacing it.)
@@ -239,13 +240,15 @@ def stale_signal_rejection(
   is_long = signal.action == SignalActionEnum.LONG
   quote_label = "ask" if is_long else "bid"
 
-  if signal.tp2:
-    passed_tp = live_price >= signal.tp2 if is_long else live_price <= signal.tp2
+  take_profit = signal.take_profit
+  if take_profit:
+    target_name = "tp" if signal.tp is not None else "tp2"
+    passed_tp = live_price >= take_profit if is_long else live_price <= take_profit
     if passed_tp:
       return (
         f"{signal.symbol} {signal.action.value} rejected: the market has already "
-        f"reached its take-profit — {quote_label} is {live_price} and tp2 is "
-        f"{signal.tp2}. Opening now would put the entry "
+        f"reached its take-profit — {quote_label} is {live_price} and {target_name} is "
+        f"{take_profit}. Opening now would put the entry "
         f"{'above' if is_long else 'below'} its own target, so the position "
         f"would start in loss with no profit left to take."
       )

@@ -12,6 +12,9 @@ class SignalActionEnum(str, Enum):
   SHORT = "SHORT"
   TP1 = "TP1"
   TP2 = "TP2"
+  # The one target of a single-target trade: a full close at market, exactly as
+  # TP2 is. An entry that has it carries ``tp`` instead of ``tp1``/``tp2``.
+  TP = "TP"
   R_SL = "R_SL"
   SL = "SL"
   FLAT = "FLAT"
@@ -53,7 +56,7 @@ class ScalingSchema(BaseModel):
 class SignalSchema(BaseModel):
   """
   Flattened SignalSchema matching the TradingSignal produced by the broker.
-  Trading signals (LONG/SHORT/TP1/TP2/SL/R_SL) carry all fields.
+  Trading signals (LONG/SHORT/TP1/TP2/TP/SL/R_SL) carry all fields.
   FLAT signals only need strategy, timestamp, action, and symbol.
   """
 
@@ -64,7 +67,7 @@ class SignalSchema(BaseModel):
   # Identity of THIS signal — unique per action, and therefore the de-duplication
   # key: a signal seen live and again in the ACK replay is recognised by this id.
   signal_id: Optional[str] = None
-  # Trade-cycle correlation id: the entry and every close (TP1/TP2/SL/R_SL/FLAT)
+  # Trade-cycle correlation id: the entry and every close (TP1/TP2/TP/SL/R_SL/FLAT)
   # of one trade share the same value. Passed through untouched — never used for
   # dedup (that is signal_id's job); forwarded on outbound TRADE events so the
   # broker can match executions back to a single cycle, and used locally to fold
@@ -76,6 +79,10 @@ class SignalSchema(BaseModel):
   sl: Optional[float] = None
   tp1: Optional[float] = None
   tp2: Optional[float] = None
+  # A single-target entry's one take-profit, sent instead of the ``tp1``/``tp2``
+  # pair. A payload may carry both shapes — the broker relays what a producer
+  # sends — and the pair then wins; see :attr:`take_profit`.
+  tp: Optional[float] = None
   is_running: Optional[bool] = None
   risk_percent: Optional[float] = None
   # Scale-in (averaging) support. When ``is_scale_position`` is True the broker
@@ -93,6 +100,18 @@ class SignalSchema(BaseModel):
   # the worker's own ``USE_ACCOUNT_EQUITY`` is left unset (None) — see
   # :meth:`worker.gateways.config.ExecutionConfig.resolve_equity_sizing`.
   use_equity_sizing: Optional[bool] = None
+
+  @property
+  def take_profit(self) -> Optional[float]:
+    """The level an entry rests as its take-profit: ``tp2``, else ``tp``.
+
+    Only one target can rest on the order. A split entry rests ``tp2`` and
+    leaves ``tp1`` to a ``TP1`` signal; a single-target entry names its one
+    target ``tp``. The pair wins when a payload carries both, so a producer
+    that sends the split shape keeps resting exactly what it rested before —
+    nothing upstream refuses the mix, and this is where it is resolved.
+    """
+    return self.tp2 if self.tp2 is not None else self.tp
 
   def scale_quantity_factor(self) -> float:
     """Quantity multiplier to apply to a *self-computed* entry volume.

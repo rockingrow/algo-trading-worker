@@ -8,8 +8,8 @@ Every incoming signal is parsed into a `SignalSchema` and passed to `SignalHandl
 | --- | --- | --- |
 | **1 — Entry** | `LONG` / `SHORT` | Force-close any stale position for the same strategy → open a fresh market order with a hard SL set on the broker/exchange server. Gated by the broker-supplied `max_open_orders` cap: an entry that would exceed the open-position cap is rejected (status `REJECTED`) and never sent to the broker. Also rejected when **another** strategy already holds the symbol, unless `FOREX_ALLOW_MULTI_STRATEGY_PER_SYMBOL` is on (FOREX only), and when **this** strategy already holds it, unless `FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL` is on and the entry carries a new `signal_uxid` — see [Key Design Decisions](design-decisions.md#signal-execution--key-design-decisions). |
 | **2 — Partial Exit** | `TP1` | Partial close using the resolved TP1 percent of live volume (or signal `quantity` when `VOLUME_DECISION_ENABLED=false`) → optionally move remaining SL to breakeven (`price_open`). TP1 percent and breakeven flag are resolved from the signal (`tp1_percent`, `move_sl_to_be`) or overridden by config (`USE_CUSTOM_POSITION_TP1_PERCENT` / `TP1_MOVE_SL_TO_BREAKEVEN`). |
-| **3 — Full Exit** | `TP2` / `SL` / `R_SL` | Close ALL open volume using the **actual live `position.volume`** — signal `quantity` is intentionally ignored |
-| **4 — Flat** | `FLAT` | Close all `OPENED`/`TP1` positions for the strategy+symbol at market price, marks status `FLATTED`. The DB row is synced to `FLATTED` without a close **only** when the broker reports nothing to close (`TradeFailureEnum.NO_POSITION`). A close the broker refuses, or one that leaves a ticket open, leaves the row open, because the position is still live |
+| **3 — Full Exit** | `TP2` / `TP` / `SL` / `R_SL` | Close ALL open volume using the **actual live `position.volume`** — signal `quantity` is intentionally ignored. `TP` is the one exit of a single-target trade and is handled exactly as `TP2` |
+| **4 — Flat** | `FLAT` | Close all `OPENED`/`TP1` positions for the strategy+symbol at market price, marks status `FLATTED`. Under `FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL` the close is narrowed to the one ticket the payload's `signal_uxid` tracks, so the strategy's sibling signals on that symbol keep running — and a `FLAT` whose uxid resolves to no tracked row closes **nothing** rather than falling back to the symbol-wide close, which would flatten those siblings to clean up one position that is already gone. The DB row is synced to `FLATTED` without a close **only** when the broker reports nothing to close (`TradeFailureEnum.NO_POSITION`). A close the broker refuses, or one that leaves a ticket open, leaves the row open, because the position is still live |
 
 ### Entry Sizing Mode — `USE_ACCOUNT_EQUITY` vs `position.use_equity_sizing`
 
@@ -78,7 +78,7 @@ With the payload above, the worker executes against the SL/TP/quantity exactly a
 ```json
 {
   "strategy": "MT5_GOLD_M5_V1",
-  "signal_uxid": "9f2c4b7e18a3d605",
+  "signal_uxid": "9F2C4B7E18A3D605",
   "timestamp": "2026-04-18T21:55:00Z",
   "action": "FLAT",
   "symbol": "XAUUSD"
@@ -92,14 +92,16 @@ Two ids travel on every signal and they answer different questions:
 | Field | Scope | Used for |
 | --- | --- | --- |
 | `signal_id` | This one signal — unique per action | **De-duplication**: a signal seen live and again in the ACK replay is recognised by this id |
-| `signal_uxid` | The whole trade — the entry and every TP/SL/FLAT that follows share one | **Correlation**: echoed on outbound `TRADE` events so the broker can gather this worker's executions under one cycle, and used locally to fold every action of a trade into a single Telegram message |
+| `signal_uxid` | The whole trade — the entry and every TP/SL/FLAT that follows share one | **Correlation**: echoed on outbound `TRADE` events so the broker can gather this worker's executions under one cycle, and used locally to fold every action of a trade into a single Telegram message. Under `FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL` it is also **addressing**, not only correlation: it is the third component of the key a tracked position is held under, so every close is scoped to the ticket its own uxid resolves to. It arrives upper-cased — the broker normalises it before publishing — and comparisons are exact |
 
 `signal_uxid` is optional, so a broker that predates the field keeps working — those signals simply fall back to one message per action. When it is present, the worker reports the whole trade in **one broadcast message that it edits in place**, laid out as three boxes:
 
 ```
 [⏳ OPENED]                        ← headline: icon + the position's latest status
-📈 LONG XAUUSD                     ┐
-----------------------------------  │ Box 1 — position: what the trade is, at
+🟩 LONG XAUUSD                     ┐
+----------------------------------  │ Box 1 — position: what the trade is
+Strategy: MT5_GOLD_M5_V1            │ (🟩 LONG / 🟥 SHORT, as in the broker's
+Signal: 9f2c4b7e18a3d605            │ message), which strategy and cycle, at
 Price: 2340.15 | Volume: 0.5 lot ⚙️ │ what price/size, with which levels, and
 SL: 2330 | TP1: 2350 | TP2: 2360    │ what the trade has booked so far
 Risk: 3% ⚙️ | Ticket: 778899        │ (summed over every close — omitted while
@@ -119,11 +121,8 @@ PnL: +51.25 📈                      │ standalone close message used. Every
 ⚙️ Settings                        ┐
 ----------------------------------  │ Box 3 — the worker configuration this
 VOLUME_DECISION_ENABLED: ENABLED    │ trade ran under (same wording as the
-RISK_PERCENTAGE: ENABLED (3.0%)     │ startup banner), which cycle it is,
-...                                 │ and the live account footer.
-----------------------------------  │
-Strategy: MT5_GOLD_M5_V1            │
-Signal: 9f2c4b7e18a3d605            ┘
+RISK_PERCENTAGE: ENABLED (3.0%)     │ startup banner) and the live account
+...                                 ┘ footer.
 ```
 
 The headline status is **the position's**, not the action's: a TP1 the broker refused leaves an `OPENED` position `OPENED`, and once a position is closed (`TP2`/`SL`/`R_SL`/`FLATTED`/…) a late or replayed action can never advertise it as live again. An admin `FLAT` closes out the position's own cycle rather than opening a new message.

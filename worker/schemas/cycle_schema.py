@@ -45,6 +45,7 @@ class CycleStatusEnum(str, Enum):
   OPENED = "OPENED"
   TP1 = "TP1"
   TP2 = "TP2"
+  TP = "TP"
   SL = "SL"
   R_SL = "R_SL"
   TERMINAL_CLOSED = "TERMINAL_CLOSED"
@@ -97,6 +98,7 @@ class CycleOutcomeEnum(str, Enum):
 TERMINAL_STATUSES: frozenset[CycleStatusEnum] = frozenset(
   {
     CycleStatusEnum.TP2,
+    CycleStatusEnum.TP,
     CycleStatusEnum.SL,
     CycleStatusEnum.R_SL,
     CycleStatusEnum.FLATTED,
@@ -162,6 +164,7 @@ class CycleEventSchema(BaseModel):
   sl: Optional[float] = None
   tp1: Optional[float] = None
   tp2: Optional[float] = None
+  tp: Optional[float] = None
 
   risk_percent: Optional[float] = None
   #: True when RISK_PERCENTAGE overrode the signal's own risk (marks it ⚙️).

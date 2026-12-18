@@ -49,7 +49,7 @@ class BaseMarketStrategy(ABC):
 
     entry             →  Group 1 (LONG / SHORT — direction encoded in signal.action)
     handle_tp1        →  Group 2 (partial close + breakeven SL)
-    handle_full_close →  Group 3 (TP2 / SL / R_SL / FLAT full exits)
+    handle_full_close →  Group 3 (TP2 / TP / SL / R_SL / FLAT full exits)
 
   Position helpers (get_open_positions, close_all_positions) are used
   by SignalHandler for pre-flight checks and stale cleanup.
@@ -319,11 +319,16 @@ class ExecutorBackedMarket(BaseMarketStrategy):
         sl_result.get("comment"),
         symbol,
       )
+      # Scoped to the one position whose stop failed. Unscoped it closed every
+      # position the strategy holds on the symbol — with several per symbol
+      # (FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL) that is sibling signals'
+      # healthy, stop-protected trades, whose rows then stayed open.
       failsafe = self._executor.close_all_positions(
         symbol,
         reason="SL_FAILSAFE",
         strategy=signal.strategy,
         fallback_close_price=signal.price,
+        position_ticket=pos.ticket,
       )
       close_result["sl_failsafe_close"] = failsafe
       if failsafe.get("success"):

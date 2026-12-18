@@ -3,7 +3,11 @@
 import json
 from types import SimpleNamespace
 
-from worker.gateways.crypto.signal_processor import CryptoSignalProcessor
+from worker.gateways.crypto.binance.user_data_stream import ExchangeCloseReason
+from worker.gateways.crypto.signal_processor import (
+  CryptoSignalProcessor,
+  _exchange_close_status,
+)
 from worker.schemas.position_schema import PositionStatusEnum
 from worker.schemas.system_schema import SystemActionEnum
 
@@ -27,6 +31,36 @@ def test_account_id_none_when_unset():
   # unreachable in production; the property just surfaces what is configured.
   proc = _proc({})
   assert proc._account_id is None
+
+
+# ── exchange-triggered close status ────────────────────────────────────────── #
+
+
+def test_exchange_take_profit_on_a_single_target_entry_is_booked_as_tp():
+  row = {"gateway_message": json.dumps({"tp": 31000.0, "tp2": None})}
+  assert _exchange_close_status(ExchangeCloseReason.TP, row) is PositionStatusEnum.TP
+
+
+def test_exchange_take_profit_on_a_split_entry_stays_tp2():
+  row = {"gateway_message": json.dumps({"tp1": 30500.0, "tp2": 31000.0})}
+  assert _exchange_close_status(ExchangeCloseReason.TP, row) is PositionStatusEnum.TP2
+
+
+def test_exchange_take_profit_on_an_entry_carrying_both_shapes_stays_tp2():
+  """TP2 is what rested, so TP2 is what filled — the same precedence as the entry."""
+  row = {"gateway_message": json.dumps({"tp": 31500.0, "tp2": 31000.0})}
+  assert _exchange_close_status(ExchangeCloseReason.TP, row) is PositionStatusEnum.TP2
+
+
+def test_exchange_take_profit_without_a_stored_entry_stays_tp2():
+  for row in ({}, {"gateway_message": "not json"}, {"gateway_message": "[]"}):
+    status = _exchange_close_status(ExchangeCloseReason.TP, row)
+    assert status is PositionStatusEnum.TP2
+
+
+def test_exchange_stop_is_not_relabelled_by_the_entry_target():
+  row = {"gateway_message": json.dumps({"tp": 31000.0})}
+  assert _exchange_close_status(ExchangeCloseReason.SL, row) is PositionStatusEnum.SL
 
 
 # ── reconciler handler ─────────────────────────────────────────────────────── #

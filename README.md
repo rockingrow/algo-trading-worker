@@ -14,7 +14,7 @@ Two markets share one pipeline, selected by `MARKET_TYPE`:
 
 ## How it works
 
-1. The Broker publishes a `SIGNAL` (`LONG` / `SHORT` / `TP1` / `TP2` / `SL` / `R_SL` / `FLAT`) on NATS.
+1. The Broker publishes a `SIGNAL` (`LONG` / `SHORT` / `TP1` / `TP2` / `TP` / `SL` / `R_SL` / `FLAT`) on NATS.
 2. The worker validates it, applies the entry guards, and executes it on the gateway.
 3. The outcome is stored in SQLite, the source of truth for every open position.
 4. A change-data-capture job publishes each position change back on the `TRADE` subject, and a

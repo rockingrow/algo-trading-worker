@@ -6,7 +6,7 @@ market strategy calls, following the three-group logic defined in logic.md:
 
   Group 1  │ LONG / SHORT  → Open a fresh position (clear any stale one first)
   Group 2  │ TP1           → Partial close + move SL to breakeven (entry price)
-  Group 3  │ TP2 / SL / R_SL / FLAT → Full close using ACTUAL volume (no signal qty)
+  Group 3  │ TP2 / TP / SL / R_SL / FLAT → Full close using ACTUAL volume (no signal qty)
 
 SignalHandler queries SQLite first for exit signals to obtain the tracked
 source_ticket, ensuring DB updates always target the correct record even
@@ -15,6 +15,7 @@ when the broker re-tickets a position after a partial close.
 
 from typing import Any, Callable, Dict, Optional
 
+from worker.db.errors import PositionStoreUnavailableError
 from worker.gateways.market_strategy import BaseMarketStrategy
 from worker.interfaces.db_protocol import PositionStoreProtocol
 from worker.logger import get_logger
@@ -28,6 +29,8 @@ logger = get_logger("worker.gateways.signal_handler")
 # NOT here — it has its own strategy-scoped handler (_handle_flat).
 _FULL_CLOSE_ACTIONS = {
   SignalActionEnum.TP2,
+  # A single-target trade's only exit: closed exactly as TP2 is.
+  SignalActionEnum.TP,
   SignalActionEnum.SL,
   SignalActionEnum.R_SL,
 }
@@ -461,7 +464,7 @@ class SignalHandler:
     return result
 
   # ------------------------------------------------------------------ #
-  #  Group 3 — Full close by ACTUAL volume (TP2 / SL / R_SL / FLAT)    #
+  #  Group 3 — Full close by ACTUAL volume (TP2 / TP / SL / R_SL / FLAT) #
   # ------------------------------------------------------------------ #
 
   def _handle_full_close(self, signal: SignalSchema) -> TradeResult:
@@ -484,10 +487,31 @@ class SignalHandler:
       )
     return result
 
+  def _db_position_after_close(
+    self, signal: SignalSchema, uxid: Optional[str]
+  ) -> Optional[Dict[str, Any]]:
+    """The tracked row for a FLAT, read after the broker already acted.
+
+    By then the outcome is decided: a store error must not turn a close that
+    succeeded into a reported failure, so the row is treated as unknown (the
+    reconcile job syncs it once the store answers again).
+    """
+    try:
+      return self._get_db_position(signal.strategy, signal.symbol, signal_uxid=uxid)
+    except PositionStoreUnavailableError as exc:
+      logger.error(
+        "[SignalHandler._handle_flat] Close done but the tracked row is unreadable "
+        "(%s) — DB left for the reconcile job | strategy=%s symbol=%s",
+        exc,
+        signal.strategy,
+        signal.symbol,
+      )
+      return None
+
   def _handle_flat(self, signal: SignalSchema) -> TradeResult:
     """FLAT: close all MT5 positions regardless of DB state, then sync DB.
 
-    Unlike TP2/SL/R_SL, FLAT must not be gated on a DB record. When the DB
+    Unlike TP2/TP/SL/R_SL, FLAT must not be gated on a DB record. When the DB
     is out of sync (position exists in MT5 but not in DB), other full-close
     handlers would bail early and leave the position open. FLAT always
     attempts the MT5 close first, then reconciles the DB afterward.
@@ -503,7 +527,21 @@ class SignalHandler:
     entry path and the unscoped-retry guard below already make.
     """
     uxid = self._uxid_scope(signal)
-    owned = self._get_db_position(signal.strategy, signal.symbol, signal_uxid=uxid)
+    try:
+      owned = self._get_db_position(signal.strategy, signal.symbol, signal_uxid=uxid)
+    except PositionStoreUnavailableError:
+      if uxid:
+        # The tracked row is what scopes the close to this signal's ticket;
+        # without it a close could reach a sibling signal's position.
+        raise
+      # FLAT is not gated on a DB record: the strategy-scoped close below needs
+      # no row, and an unreadable store must not keep a position open.
+      logger.error(
+        "[SignalHandler._handle_flat] Tracked row unreadable — closing the "
+        "strategy's %s positions without it.",
+        signal.symbol,
+      )
+      owned = None
     if uxid and not owned:
       logger.warning(
         "[SignalHandler._handle_flat] No tracked position for strategy=%s "
@@ -557,9 +595,7 @@ class SignalHandler:
         )
 
     if result.get("success"):
-      db_pos = owned or self._get_db_position(
-        signal.strategy, signal.symbol, signal_uxid=uxid
-      )
+      db_pos = owned or self._db_position_after_close(signal, uxid)
       if db_pos:
         result["source_ticket"] = db_pos["ref_source_id"]
       logger.info(
@@ -585,9 +621,7 @@ class SignalHandler:
       return result
 
     # MT5 had no positions to close — check if DB has a stale open record
-    db_pos = owned or self._get_db_position(
-      signal.strategy, signal.symbol, signal_uxid=uxid
-    )
+    db_pos = owned or self._db_position_after_close(signal, uxid)
     if db_pos:
       logger.warning(
         "[SignalHandler._handle_flat] No MT5 positions but DB has open record — "

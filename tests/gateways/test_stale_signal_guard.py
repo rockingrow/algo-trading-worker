@@ -34,6 +34,14 @@ def test_long_rejected_when_ask_already_past_tp2():
   assert "tp2 is 2050.0" in reason
 
 
+def test_single_target_long_rejected_when_ask_already_past_tp():
+  # A single-target entry's resting target is ``tp``; the guard reads that one.
+  signal = make_signal(tp1=None, tp2=None, tp=2050.0)
+  reason = guard.stale_signal_rejection(signal, 2055.0, {})
+  assert reason is not None
+  assert "tp is 2050.0" in reason
+
+
 def test_long_rejected_when_ask_exactly_at_tp2():
   # At the target there is nothing left to capture, so the boundary rejects too.
   assert guard.stale_signal_rejection(make_signal(), 2050.0, {}) is not None

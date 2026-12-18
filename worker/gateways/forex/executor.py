@@ -102,6 +102,22 @@ class ForexExecutor:
     terminal-close detection)."""
     return set(self._strategy_magic_map.values())
 
+  def strategy_for_magic(self, magic: Optional[int]) -> Optional[str]:
+    """The strategy *magic* belongs to, or ``None`` if it maps to nothing.
+
+    The reverse of :meth:`_magic_for`, used when a position has to be attributed
+    back to a strategy — importing a live position the DB does not track. The
+    map is injective (``StrategySettings`` refuses duplicate magics precisely
+    because a shared one defeats per-strategy isolation), so the answer is
+    unambiguous when it exists.
+    """
+    if magic is None:
+      return None
+    for strategy, mapped in self._strategy_magic_map.items():
+      if mapped == magic:
+        return strategy
+    return None
+
   def set_strategy_magic_map(self, mapping: Optional[Dict[str, int]]) -> None:
     """Replace the per-strategy magic map at runtime.
 
@@ -213,8 +229,10 @@ class ForexExecutor:
     # risk_cash is spread over the real SL distance, so sizing on the signal's
     # (narrower) stop and then submitting the widened one silently makes the
     # position risk more than RISK_PERCENTAGE of capital.
+    # One take-profit rests on the order: ``tp`` on a single-target entry, else
+    # ``tp2``. ``tp1`` never rests — it runs as a partial close on a TP1 signal.
     sl, tp = self._stop_validator.validate_stops(
-      spec, side, tick, signal.sl, signal.tp2
+      spec, side, tick, signal.sl, signal.take_profit
     )
 
     requested_volume = self._resolve_entry_volume(signal, spec, price, sl)
@@ -481,7 +499,7 @@ class ForexExecutor:
       return self._ticket_not_found("update_sl", symbol, position_ticket)
     return self._gateway.modify_sl(pos, new_sl)
 
-  # ── TP2 / SL / R_SL: full close ───────────────────────────────────────── #
+  # ── TP2 / TP / SL / R_SL: full close ──────────────────────────────────── #
 
   def close_all_positions(
     self,

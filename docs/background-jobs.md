@@ -28,7 +28,7 @@ Every 5 seconds the job calls `scan_terminal_closed_positions()` (`worker/gatewa
 On each event the job then:
 
 - **4.1** Sends a Telegram notification with full position and account context.
-- **4.2** Writes a row to `position_logs` with `author = 'terminal'` (vs `'broker'` for NATS-triggered rows) and updates `positions.status → TERMINAL_CLOSED`. `PositionCDC` then picks up the pending row and publishes a `TRADE` event to the Broker via NATS.
+- **4.2** Writes a row to `position_logs` with `author = 'terminal'` (vs `'broker'` for NATS-triggered rows), `action` = the close reason, and updates `positions.status` to the action the close amounts to (`terminal_close_status`): `TP` → `TP2`, or `TP` when the stored entry signal carried `tp` and no `tp2` (`entry_is_single_target`, the level the order actually rested); `SL` → `SL`, or `R_SL` when the row had already taken `TP1` **and** the stop that filled was the break-even one; `STOP_OUT` / `MANUAL` → `TERMINAL_CLOSED`. Whether the stop had moved is read off the fill (`stopped_at_entry`): after `TP1` it rests either at the entry (break-even move on) or at the original `sl` (move off), nothing on the row or in MT5's history records which, and the fill lands next to the level that triggered. Without the entry, the original `sl` or the fill price the stop is reported as `SL`. The comment keeps `Terminal close [<reason>]`. `PositionCDC` then picks up the pending row and publishes a `TRADE` event to the Broker via NATS. The status is what the broker shows as the trade's last action — and any status other than `TP2` / `SL` / `R_SL` closes its broadcast cycle as `FLAT` — which is why a stop or target hit is not recorded as `TERMINAL_CLOSED`. The CRYPTO exchange-close path maps its take-profit and stop fills to `TP2` and `SL` too.
 
 ### Resilience during MT5 reconnect
 
@@ -94,7 +94,7 @@ Connectivity — not `is_market_closed()` — is the gate. Scans used to be skip
 
 ### Missed-close handling (`ForexSignalProcessor._on_missed_close`)
 
-The exact close reason/price is unknown (the deal-history event is what carries those), so the row is marked `TERMINAL_CLOSED` — the same status `MT5EventJob` uses for a platform-side close — with a best-effort mid price (`gateway.get_tick`), an author-`terminal` `position_logs` row, and a comment flagging it as reconciled. `PositionCDC` then publishes the status downstream as usual, and a `Position Reconciled — Closed on Broker` Telegram notification is sent.
+The exact close reason/price is unknown (the deal-history event is what carries those), so the row is marked `TERMINAL_CLOSED` — the status `MT5EventJob` uses for a platform-side close that is no strategy action — with a best-effort mid price (`gateway.get_tick`), an author-`terminal` `position_logs` row, and a comment flagging it as reconciled. `PositionCDC` then publishes the status downstream as usual, and a `Position Reconciled — Closed on Broker` Telegram notification is sent.
 
 ## CryptoReconcileJob — Missed-Fill & Manual-Position Reconciliation (`worker/gateways/crypto/reconcile_job.py`)
 
@@ -135,7 +135,9 @@ Idempotency doesn't depend on the generated id: the reconciler only ever imports
 
 ## PositionCDC — NATS Trade Publisher (`worker/jobs/cdc_job.py`)
 
-`PositionCDC` implements Change Data Capture on the local SQLite `positions` table. It polls every 2 seconds for rows whose `sync_status` is `PENDING` (set automatically on insert or update), serialises them as `PositionEvent` messages, and publishes them to the NATS `TRADE` subject. After a successful publish the row is marked `PUBLISHED`.
+`PositionCDC` implements Change Data Capture on the local SQLite `positions` table. It polls every 2 seconds for rows whose `sync_status` is `PENDING` (set automatically on insert or update), serialises them as `PositionEvent` messages, and publishes them to the NATS `TRADE` subject, oldest row first.
+
+A row is marked `PUBLISHED` only once the NATS server has **confirmed** the event. `NATSPublisher.publish_confirmed` publishes and then flushes, and the flush is a PING/PONG round-trip the server answers only after reading everything sent before it. If the confirmation fails (NATS down, reconnecting, buffer full), that row and every later one stay `PENDING`. The CDC retries on the next poll and logs the outage once, not on every poll. The mark is also conditional on `positions.sync_version`, the counter every status change bumps: a change written between the CDC's read and its mark keeps the row `PENDING`, so the newer state is published too. `updated_at` is not used for this, because its one-second resolution cannot tell apart two changes in the same second.
 
 ### PositionEvent fields
 
@@ -147,9 +149,9 @@ Idempotency doesn't depend on the generated id: the reconciler only ever imports
 | `market` | `MARKET_TYPE` from settings (e.g. `forex`, `crypto`) |
 | `gateway` | Gateway/platform name (e.g. `MT5`, `BINANCE`) — sent alongside `account_id` because the raw account id is not unique on its own (it can collide across markets/gateways) |
 | `account_balance` / `account_leverage` | Snapshot from the gateway's account (`account_info_fn`) at poll time (CRYPTO reports balance only; leverage is `null`) |
-| `signal_id`, `sl`, `tp1`, `tp2`, `risk_percent`, `magic` | Extracted from the original signal JSON stored in `positions.gateway_message` |
+| `signal_id`, `sl`, `tp1`, `tp2`, `tp`, `risk_percent`, `magic` | Extracted from the original signal JSON stored in `positions.gateway_message` |
 
-The Broker handler is expected to be idempotent (upsert by `market + gateway + account_id + ticket`), so at-least-once delivery is safe even if the worker restarts mid-publish.
+The Broker handler is expected to be idempotent (upsert by `market + gateway + account_id + ticket`), so at-least-once delivery is safe even if the worker restarts mid-publish. An event buffered but not confirmed before a reconnect can arrive twice, which the upsert absorbs.
 
 ## NotificationJob — Telegram Outbox Dispatcher (`worker/jobs/notification_job.py`)
 
@@ -170,13 +172,26 @@ In-process callers stay decoupled: they hold an `OutboxNotifier` whose `send_mes
 
 ### Retry semantics
 
+A due row is **claimed before it is sent**: `claim_notification` increments
+`attempts` and pushes `next_attempt_at` out, conditional on the `attempts` value
+the poll read (a compare-and-set). The send happens only if the claim won.
+
 | Outcome | Action |
 | --- | --- |
+| Claim lost (the row moved on since the poll) | Skip it; nothing is sent |
 | Success (HTTP 200 for every chat ID) | `DELETE` the row (hard-delete; no `status` column required) |
-| Partial / total failure | `attempts += 1`, set `next_attempt_at = now + backoff[attempts]`, store `last_error` |
+| Partial / total failure | Store `last_error` and the backoff `next_attempt_at` — `attempts` was already counted by the claim |
 | `attempts >= max_attempts` (default `5`) | Row becomes dead-letter — skipped by the polling query and left in place for inspection |
 
 Backoff schedule (indexed by attempt, capped at last): **5s → 30s → 2m → 10m**. The polling query is `WHERE attempts < max_attempts AND (next_attempt_at IS NULL OR next_attempt_at <= now)` and is served by the `idx_notifications_pending` index.
+
+Counting the send before it happens is what makes `max_attempts` bound **sends**
+rather than failures. The job used to send and then delete, so a crash in
+between re-sent the message on the next poll — and kept re-sending it, because a
+crash incremented nothing. Telegram offers no idempotency key, so a crash inside
+the send window can still duplicate one message; what the claim removes is the
+unbounded resend. The per-trade cycle path has the stronger property instead: its
+message is edited in place, so re-delivering it is harmless.
 
 ### Direct-send escape hatches
 
