@@ -657,58 +657,46 @@ def test_update_sl_matches_a_text_ticket_from_the_db(config):
   assert [m["position"].ticket for m in ex._gateway.modified] == [302]
 
 
-# ── The entry comment fits the gateway's budget, tail first ────────────────── #
+# ── The entry comment is the signal_uxid, fitted to the gateway's budget ───── #
 #
 # MT5 refuses a request whose comment reaches 30 characters (see
-# ``MT5Gateway``), and the composed comment is ``<strategy> <last 2 of
-# signal_id>``: a 29-character strategy name made it 32, the wrapper rejected
-# the request client-side and the entry was never placed. What has to give way
-# is the strategy name, not the two-character tail — the tail is what
-# distinguishes the comments of two tickets one strategy holds on one symbol.
+# ``MT5Gateway``). The comment carries only the cycle's ``signal_uxid``; one too
+# long for the budget keeps its head and tail around an ellipsis.
 
-_LONG_STRATEGY = "SIGNAL_SIMULATOR_LIFECYCLE_V1"  # 29 chars: the whole budget
-_SIGNAL_ID = "42e384fb-267e-448b-8299-b1bab72d98fe"
+_UXID = "9F2C4B7E18A3D605"  # what the broker issues: 16 hex characters
+_LONG_UXID = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"  # 36 chars: over the budget
 
 
-def _long_strategy_executor(config, gateway):
-  return ForexExecutor(
-    gateway=gateway, config=config, strategy_magic_map={_LONG_STRATEGY: 12345}
-  )
-
-
-def test_entry_comment_is_fitted_to_the_gateway_budget(config):
-  gw = FakePlatformGateway()
-  res = _long_strategy_executor(config, gw).open_position(
-    make_signal(
-      SignalActionEnum.LONG, strategy=_LONG_STRATEGY, signal_id=_SIGNAL_ID, sl=1990.0
-    )
-  )
-
-  assert res["success"] is True
-  comment = gw.placed[0]["comment"]
-  assert len(comment) <= gw.order_comment_max
-  assert comment == comment.rstrip()
-  # The signal tail survives; the strategy name is what was trimmed for it.
-  assert comment == "SIGNAL_SIMULATOR_LIFECYCLE fe"
-
-
-def test_entry_comment_that_already_fits_is_unchanged(config):
+def _entry_comment_of(config, **overrides):
   gw = FakePlatformGateway()
   _executor(config, gw).open_position(
-    make_signal(SignalActionEnum.LONG, signal_id="a-04", sl=1990.0)
+    make_signal(SignalActionEnum.LONG, sl=1990.0, **overrides)
   )
+  return gw, gw.placed[0]["comment"]
 
-  assert gw.placed[0]["comment"] == "strat-1 04"
+
+def test_entry_comment_is_the_signal_uxid_alone(config):
+  _, comment = _entry_comment_of(config, signal_uxid=_UXID, signal_id="a-04")
+
+  assert comment == _UXID
 
 
-def test_entry_comment_without_a_signal_id_is_the_strategy_alone(config):
-  """A payload carrying no ``signal_id`` has no tail to keep, and the name must
-  not come back with a trailing separator where it used to be."""
-  gw = FakePlatformGateway()
-  _long_strategy_executor(config, gw).open_position(
-    make_signal(
-      SignalActionEnum.LONG, strategy=_LONG_STRATEGY, signal_id=None, sl=1990.0
-    )
-  )
+def test_entry_comment_over_budget_keeps_head_and_tail(config):
+  gw, comment = _entry_comment_of(config, signal_uxid=_LONG_UXID)
 
-  assert gw.placed[0]["comment"] == _LONG_STRATEGY
+  assert len(comment) == gw.order_comment_max
+  assert comment == (_LONG_UXID[:13] + "...." + _LONG_UXID[-12:])
+
+
+def test_entry_comment_exactly_at_budget_is_unchanged(config):
+  uxid = "A" * 29
+  _, comment = _entry_comment_of(config, signal_uxid=uxid)
+
+  assert comment == uxid
+
+
+def test_entry_comment_without_a_uxid_is_empty(config):
+  """No uxid means no comment — never the strategy or the signal_id."""
+  _, comment = _entry_comment_of(config, signal_uxid=None, signal_id="a-04")
+
+  assert comment == ""

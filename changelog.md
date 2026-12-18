@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **A FOREX entry's order comment is now the `signal_uxid` alone.** It used to be the strategy name plus the last two characters of `signal_id`; the strategy is already identified by the magic number, and the uxid is the id that ties a ticket in the terminal to the broker's broadcast message for the cycle. A uxid longer than the platform's comment budget (29 on MT5; the broker's are 16) keeps its head and tail around `....`; a payload without one gets an empty comment. Binance `clientOrderId` is unchanged.
+
 ## [1.3.2] - 2026-12-18
 
 ### Added
