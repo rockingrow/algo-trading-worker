@@ -12,6 +12,7 @@ from pydantic import SecretStr
 
 from worker import icons
 from worker.logger import get_logger
+from worker.redaction import register_secret
 from worker.settings import settings
 
 logger = get_logger("worker.services.notification_service")
@@ -119,6 +120,10 @@ class TelegramNotification(Notification):
   ):
     self.enabled = settings.telegram.enabled
     self.bot_token = bot_token if bot_token is not None else settings.telegram.bot_token
+    # The Bot API carries the token in the URL, so any transport error message
+    # quotes it. Register it so the logging filter can strip it even when the
+    # caller passed a token that is not in settings.
+    register_secret(self.bot_token)
     self.targets = parse_chat_targets(
       chat_ids if chat_ids is not None else settings.telegram.chat_id
     )
@@ -213,6 +218,7 @@ class TelegramCycleNotification:
   def __init__(self, bot_token: SecretStr | None = None) -> None:
     self.enabled = settings.telegram.enabled
     self.bot_token = bot_token if bot_token is not None else settings.telegram.bot_token
+    register_secret(self.bot_token)
 
   def _api_url(self, method: str) -> str:
     return f"https://api.telegram.org/bot{self.bot_token.get_secret_value()}/{method}"
