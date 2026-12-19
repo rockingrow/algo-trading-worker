@@ -44,6 +44,14 @@ _BOT_TOKEN_IN_URL = re.compile(r"(?<=/bot)[^/\s'\"]*:[^/\s'\"]*")
 #: A bare Telegram bot token (``123456789:AA…``) outside a URL.
 _BARE_BOT_TOKEN = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}\b")
 
+#: Shortest value that is redacted by literal match. A floor is needed because
+#: replacing a two-character "secret" would blank out unrelated words, but it
+#: has to sit below the length of a real credential: at 8 a seven-character MT5
+#: password went through in clear while every ``SecretStr`` looked covered.
+#: Four is the compromise — short enough for any plausible credential, long
+#: enough that an accidental match is a curiosity rather than a redacted log.
+_MIN_SECRET_LEN = 4
+
 #: Values registered at runtime, for secrets that never pass through settings.
 _EXTRA_SECRETS: set[str] = set()
 
@@ -55,11 +63,11 @@ def register_secret(value: str | SecretStr | None) -> None:
   """Add one more literal value to redact from every later log line.
 
   For credentials that are passed in rather than read from settings — a bot
-  token handed to a notifier by a caller, say. Short values are ignored: a
-  one- or two-character "secret" would blank out unrelated text.
+  token handed to a notifier by a caller, say. Values under
+  :data:`_MIN_SECRET_LEN` characters are ignored.
   """
   raw = value.get_secret_value() if isinstance(value, SecretStr) else value
-  if raw and len(raw) >= 8:
+  if raw and len(raw) >= _MIN_SECRET_LEN:
     _EXTRA_SECRETS.add(raw)
 
 
@@ -74,7 +82,7 @@ def reset_cache() -> None:
 
 
 def _iter_secret_values(model: object) -> Iterable[str]:
-  """Yield every non-empty ``SecretStr`` value inside *model*, one level deep.
+  """Yield every ``SecretStr`` value inside *model* worth redacting.
 
   One level is all the settings tree has: ``Settings`` holds the per-topic
   groups, and the secrets live on those groups.
@@ -86,7 +94,7 @@ def _iter_secret_values(model: object) -> Iterable[str]:
     value = getattr(model, name, None)
     if isinstance(value, SecretStr):
       raw = value.get_secret_value()
-      if raw and len(raw) >= 8:
+      if raw and len(raw) >= _MIN_SECRET_LEN:
         yield raw
     elif hasattr(type(value), "model_fields"):
       yield from _iter_secret_values(value)
