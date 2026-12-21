@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A FOREX signal no longer lands on a different instrument that shares its name prefix.** `SymbolResolver` took the first broker symbol that *starts with* the signal's symbol, in the order the terminal listed them — so a signal for `USTEC` traded `USTECx100` whenever the broker listed it first, a separate contract with its own lot size and tick value (the same `0.01` lot carries a very different SL risk). It now prefers the exact name, then the shortest name (the base plus the shortest broker suffix such as `XAUUSDm`), and only then the broker's order. An exact name that exists but is not tradeable at that moment is never replaced by a longer match, and that miss is not cached, so it resolves normally once the symbol reopens. When the broker has no exact name, the substitute is chosen with a warning to check its lot size and tick value. Restart the worker to drop the cached resolution.
+
 ### Changed
 
 - **A FOREX entry's order comment is now the `signal_uxid` alone.** It used to be the strategy name plus the last two characters of `signal_id`; the strategy is already identified by the magic number, and the uxid is the id that ties a ticket in the terminal to the broker's broadcast message for the cycle. A uxid longer than the platform's comment budget (29 on MT5; the broker's are 16) keeps its head and tail around `....`; a payload without one gets an empty comment. Binance `clientOrderId` is unchanged.
