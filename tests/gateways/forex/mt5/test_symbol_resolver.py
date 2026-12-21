@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 from helpers import FakeMt5, make_tick
 
+from worker.gateways.forex.mt5 import symbol_resolver
 from worker.gateways.forex.mt5.symbol_resolver import SymbolResolver
 
 
@@ -59,6 +60,60 @@ def test_skips_disabled_symbol():
   resolver = SymbolResolver(mt5)
   # only candidate is disabled -> falls through to base symbol
   assert resolver.get_symbol("XAUUSD") == "XAUUSD"
+
+
+def _sym(name, trade_mode=4, visible=True):
+  return SimpleNamespace(name=name, trade_mode=trade_mode, visible=visible)
+
+
+def test_prefers_the_exact_symbol_over_a_longer_prefix_match():
+  """USTECx100 is a different contract; broker order must not pick it."""
+  mt5 = FakeMt5(symbols=[_sym("USTECx100"), _sym("USTEC")])
+  assert SymbolResolver(mt5).get_symbol("USTEC") == "USTEC"
+
+
+def test_prefers_the_shortest_suffix_when_there_is_no_exact_match():
+  mt5 = FakeMt5(symbols=[_sym("XAUUSDmicro"), _sym("XAUUSDm")])
+  assert SymbolResolver(mt5).get_symbol("XAUUSD") == "XAUUSDm"
+
+
+def test_equal_length_candidates_keep_broker_order():
+  mt5 = FakeMt5(symbols=[_sym("XAUUSDc"), _sym("XAUUSDm")])
+  assert SymbolResolver(mt5).get_symbol("XAUUSD") == "XAUUSDc"
+
+
+def test_disabled_exact_symbol_is_not_replaced_by_a_prefix_match():
+  mt5 = FakeMt5(symbols=[_sym("USTECx100"), _sym("USTEC", trade_mode=0)])
+  resolver = SymbolResolver(mt5)
+  assert resolver.get_symbol("USTEC") == "USTEC"
+  assert "USTEC" not in resolver._cache  # retried once it is tradeable again
+
+
+def test_exact_symbol_is_picked_up_once_it_becomes_tradeable():
+  mt5 = FakeMt5(symbols=[_sym("USTECx100"), _sym("USTEC", trade_mode=0)])
+  resolver = SymbolResolver(mt5)
+  resolver.get_symbol("USTEC")
+  mt5._symbols = [_sym("USTECx100"), _sym("USTEC")]
+  assert resolver.get_symbol("USTEC") == "USTEC"
+
+
+def test_non_exact_pick_is_warned_about(monkeypatch):
+  warnings = []
+  # The worker loggers do not propagate, so caplog cannot see them.
+  monkeypatch.setattr(symbol_resolver.logger, "warning", warnings.append)
+  mt5 = FakeMt5(symbols=[_sym("USTECx100")])
+  assert SymbolResolver(mt5).get_symbol("USTEC") == "USTECx100"
+  assert any("No exact symbol USTEC" in w for w in warnings)
+
+
+def test_only_the_chosen_symbol_is_subscribed():
+  mt5 = FakeMt5(
+    symbols=[_sym("USTECx100", visible=False), _sym("USTEC", visible=False)]
+  )
+  mt5.symbol_info_tick = lambda name: make_tick()
+  SymbolResolver(mt5).get_symbol("USTEC")
+  assert ("USTEC", True) in mt5.selected
+  assert ("USTECx100", True) not in mt5.selected
 
 
 # ── First-quote wait after symbol_select ───────────────────────────────────── #

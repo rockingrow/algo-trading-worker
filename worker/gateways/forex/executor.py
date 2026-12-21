@@ -51,23 +51,28 @@ _ACTION_SIDE = {"LONG": SIDE_LONG, "SHORT": SIDE_SHORT}
 _MARGIN_USABLE_FRACTION = 0.95
 
 
-def _entry_comment(strategy: str, signal_id: Optional[str], max_len: int) -> str:
-  """The order comment for an entry: *strategy* plus the tail of *signal_id*,
-  fitted into the platform's *max_len*.
+_COMMENT_ELLIPSIS = "...."
 
-  The strategy name alone can fill the budget — MT5 accepts 29 characters and a
-  29-character strategy name is a real one — and the platform refuses the whole
-  order rather than trimming the label itself. What gives way is the name, not
-  the two-character signal tail: the tail is the only thing distinguishing the
-  comments of two tickets one strategy holds on the same symbol
-  (FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL), which is precisely when an operator
-  reads them in the terminal.
+
+def _entry_comment(signal_uxid: Optional[str], max_len: int) -> str:
+  """The order comment for an entry: the trade cycle's *signal_uxid* and nothing
+  else, fitted into the platform's *max_len*.
+
+  The uxid is what ties the ticket in the terminal back to the broker's
+  broadcast message for the cycle, so it is the only thing worth the budget; the
+  strategy is already identified by the magic number. The platform refuses the
+  whole order rather than trimming the comment itself, so an id that does not fit
+  keeps its head and tail around an ellipsis — both ends stay searchable. A
+  payload without a uxid (an older broker) gets an empty comment rather than a
+  stand-in that could be mistaken for one.
   """
-  tail = (signal_id or "")[-2:]
-  if not tail:
-    return strategy[:max_len].rstrip()
-  head = strategy[: max(max_len - len(tail) - 1, 0)].rstrip()
-  return f"{head} {tail}".strip()
+  uxid = (signal_uxid or "").strip()
+  if len(uxid) <= max_len:
+    return uxid
+  keep = max(max_len - len(_COMMENT_ELLIPSIS), 0)
+  head = keep - keep // 2
+  tail = uxid[len(uxid) - keep // 2 :] if keep // 2 else ""
+  return f"{uxid[:head]}{_COMMENT_ELLIPSIS}{tail}"[:max_len]
 
 
 class ForexExecutor:
@@ -244,8 +249,7 @@ class ForexExecutor:
       )
 
     comment = _entry_comment(
-      signal.strategy,
-      signal.signal_id,
+      signal.signal_uxid,
       getattr(
         self._gateway, "order_comment_max", BasePlatformGateway.order_comment_max
       ),

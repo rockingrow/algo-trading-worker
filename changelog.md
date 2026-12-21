@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.3] - 2026-12-22
+
+### Fixed
+
+- **A FOREX signal no longer lands on a different instrument that shares its name prefix.** `SymbolResolver` took the first broker symbol that *starts with* the signal's symbol, in the order the terminal listed them — so a signal for `USTEC` traded `USTECx100` whenever the broker listed it first, a separate contract with its own lot size and tick value (the same `0.01` lot carries a very different SL risk). It now prefers the exact name, then the shortest name (the base plus the shortest broker suffix such as `XAUUSDm`), and only then the broker's order. An exact name that exists but is not tradeable at that moment is never replaced by a longer match, and that miss is not cached, so it resolves normally once the symbol reopens. When the broker has no exact name, the substitute is chosen with a warning to check its lot size and tick value. Restart the worker to drop the cached resolution.
+
+### Changed
+
+- **A FOREX entry's order comment is now the `signal_uxid` alone.** It used to be the strategy name plus the last two characters of `signal_id`; the strategy is already identified by the magic number, and the uxid is the id that ties a ticket in the terminal to the broker's broadcast message for the cycle. A uxid longer than the platform's comment budget (29 on MT5; the broker's are 16) keeps its head and tail around `....`; a payload without one gets an empty comment. Binance `clientOrderId` is unchanged.
+
+### Security
+
+- **The Telegram bot token no longer reaches the logs.** The Bot API carries the token in the request URL, and `requests` quotes the URL in its exception messages — so a failed send (an SSL error, a timeout, a DNS failure) printed `https://api.telegram.org/bot<TOKEN>/sendMessage` with its whole traceback to the console, into `logs/<date>.log` and, with `TELEGRAM_LOG_ERRORS_ENABLED`, into the error chat. `get_logger` now attaches `SecretRedactingFilter` (`worker/redaction.py`) to each logger, so every handler receives the record already scrubbed — message, `%`-args and traceback alike. A secret is matched two ways: by value, from every `SecretStr` on the settings groups (the tree is walked, so MT5 and exchange credentials, the NATS and broker tokens are covered too, and a new secret setting needs no registration), and by shape, for anything in a `/bot…:…/` URL segment or a bare `<id>:<hash>` that never came from settings. The host and the API method are kept, so the error is still diagnosable, and the value is replaced with `***REDACTED***` rather than dropped, so a hidden token cannot be mistaken for an empty one. Third-party loggers are covered as well — `urllib3` prints the token in its request line, and a filter on an ancestor logger never sees a propagated record, so the filter is attached to every handler in the process. No setting changed, and a log line can never be lost to redaction: the filter swallows its own errors, since `Logger.handle` calls filters outside any try/except and an error there would surface at the `logger.*` call itself. **A token that has already been logged stays in the old log files and in any chat they were forwarded to — rotate it with @BotFather and delete the affected `logs/*.log`.**
+
 ## [1.3.2] - 2026-12-18
 
 ### Added
