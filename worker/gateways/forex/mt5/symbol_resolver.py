@@ -46,21 +46,53 @@ class SymbolResolver:
       logger.warning(f"No symbols found matching {base_symbol}")
       return base_symbol
 
-    for sym in symbols:
-      # Check if name starts with base_symbol and is tradeable
-      if (
-        sym.name.startswith(base_symbol)
-        and sym.trade_mode != self._mt5.SYMBOL_TRADE_MODE_DISABLED
-      ):
-        if not sym.visible:
-          self._mt5.symbol_select(sym.name, True)
-          self._await_first_tick(sym.name)
+    candidates = [
+      sym
+      for sym in symbols
+      if sym.name.startswith(base_symbol)
+      and sym.trade_mode != self._mt5.SYMBOL_TRADE_MODE_DISABLED
+    ]
+    # An exact name that exists but is not tradeable right now must not hand the
+    # signal to a longer prefix match (``USTECx100``), and the fallback must not be
+    # cached: return the base so the trade fails cleanly and retry on the next call.
+    if not any(s.name == base_symbol for s in candidates) and any(
+      s.name == base_symbol for s in symbols
+    ):
+      logger.warning(
+        f"{base_symbol} exists but trading is disabled — not substituting "
+        "a different symbol"
+      )
+      return base_symbol
 
-        logger.info(f"Resolved symbol: {base_symbol} -> {sym.name}")
-        self._cache[base_symbol] = sym.name
-        return sym.name
+    if not candidates:
+      return base_symbol
 
-    return base_symbol
+    # ``symbols_get`` returns broker order, so taking the first prefix match let a
+    # different instrument win — ``USTECx100`` (a distinct contract with its own
+    # lot size) listed ahead of ``USTEC``. An exact name is the instrument the
+    # signal asked for; failing that, the shortest name is the base plus the
+    # shortest broker suffix (``XAUUSDm``), the least likely to be another product.
+    # ``min`` returns the first of equal keys, so equal lengths keep broker order.
+    sym = min(candidates, key=lambda s: (s.name != base_symbol, len(s.name)))
+    if len(candidates) > 1:
+      names = ", ".join(s.name for s in candidates)
+      logger.info(f"Several symbols match {base_symbol} ({names}) — using {sym.name}")
+
+    if sym.name != base_symbol:
+      # The name alone cannot tell a broker suffix (``XAUUSDm``) from another
+      # contract (``USTECx100``), so make a non-exact pick visible to the operator.
+      logger.warning(
+        f"No exact symbol {base_symbol} on the broker — trading {sym.name}, "
+        "which may be a different contract; verify its lot size and tick value"
+      )
+
+    if not sym.visible:
+      self._mt5.symbol_select(sym.name, True)
+      self._await_first_tick(sym.name)
+
+    logger.info(f"Resolved symbol: {base_symbol} -> {sym.name}")
+    self._cache[base_symbol] = sym.name
+    return sym.name
 
   def _await_first_tick(self, name: str) -> None:
     """Block briefly until a symbol just added to Market Watch has a live quote.
