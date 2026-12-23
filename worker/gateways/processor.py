@@ -783,8 +783,11 @@ class BaseSignalProcessor(
        signals on one symbol consume the same slots as signals spread across
        symbols.
     3. **Staleness** — needs a live quote from the broker (a tick read / REST
-       round-trip), so it runs last: no reason to pay for one on an entry the
-       two DB-only guards above already rejected.
+       round-trip), so it runs after them: no reason to pay for one on an entry
+       the two DB-only guards above already rejected.
+    4. **Risk ceiling** — the market's own check that the lot it would send does
+       not risk far more than intended. After staleness, because it sizes the
+       entry on the same live quote.
     """
     market = getattr(self.handler, "strategy", None)
     allow_multi_strategy = bool(
@@ -811,9 +814,38 @@ class BaseSignalProcessor(
     if reason is not None:
       return reason
 
-    return guard.stale_signal_rejection(
+    reason = guard.stale_signal_rejection(
       signal, self._entry_quote(signal), self.settings
     )
+    if reason is not None:
+      return reason
+
+    return self._entry_risk_rejection(signal)
+
+  def _entry_risk_rejection(self, signal: SignalSchema) -> Optional[str]:
+    """Ask the market whether *signal* would risk too much.
+
+    A market strategy (or a test double) without the capability has no ceiling.
+    Unlike :meth:`_entry_quote`, an error refuses the entry: a market that has no
+    ceiling, or has it switched off, answers without reading the broker, so an
+    error means a ceiling the operator turned on could not be checked.
+    """
+    strategy = getattr(self.handler, "strategy", None)
+    checker = getattr(strategy, "entry_risk_rejection", None)
+    if checker is None:
+      return None
+    try:
+      return checker(signal)
+    except Exception:
+      log.exception(
+        "[%s Process] Risk check failed for %s — entry refused.",
+        self.name,
+        signal.symbol,
+      )
+      return (
+        f"{signal.symbol} {signal.action.value} rejected: the risk check failed, "
+        "so the entry cannot be cleared. See the worker log."
+      )
 
   def _entry_quote(self, signal: SignalSchema) -> Optional[float]:
     """Live price the entry would fill at, or ``None`` when it can't be read.

@@ -17,7 +17,7 @@ broker-level isolation without a DB lookup.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from worker.gateways.config import ExecutionConfig
 from worker.gateways.forex.base import (
@@ -248,6 +248,13 @@ class ForexExecutor:
         volume=requested_volume,
       )
 
+    # Asked again on the lot about to be sent: the entry guard judged an earlier
+    # quote and equity read, and a stale position may have been closed since.
+    over_risk = self._risk_ceiling_rejection(signal, spec, price, sl, volume)
+    if over_risk is not None:
+      logger.error(f"[open_position] {over_risk}")
+      return TradeResult.fail(over_risk, volume=volume)
+
     comment = _entry_comment(
       signal.signal_uxid,
       getattr(
@@ -289,6 +296,124 @@ class ForexExecutor:
       return None
     return tick.ask if side == SIDE_LONG else tick.bid
 
+  # ── Risk ceiling ──────────────────────────────────────────────────────── #
+
+  def entry_risk_rejection(self, signal: SignalSchema) -> Optional[str]:
+    """A reason to refuse *signal* because its lot would risk more than
+    ``FOREX_MAX_RISK_RATIO`` times what was asked for, else ``None``.
+
+    Sizing cannot go below the broker's minimum lot, so on a small account the
+    lot is lifted to it and the position risks a multiple of the configured
+    percentage. The comparison is lot against lot: what
+    :meth:`_resolve_entry_volume` would send over the exact lot before rounding.
+    At one stop distance that is the ratio of the risks, and it holds for a lot
+    sized from risk and for one converted from the payload quantity.
+
+    With the ceiling on, an entry whose intended lot cannot be worked out (no
+    symbol spec, no equity, no tick value) is refused as well: sizing answers
+    those cases with a minimum lot of unknown risk. Two cases are left to the
+    order path: no quote, which it refuses itself, and risk sizing without a
+    stop, where there is no risk to compare.
+
+    Margin is not considered. It can only shrink the lot, and never below the
+    minimum that this check is about.
+    """
+    max_ratio = self._config.forex_max_risk_ratio
+    if max_ratio <= 0:
+      return None
+    side = _ACTION_SIDE.get(signal.action.value)
+    if side is None:
+      return None
+
+    symbol = self.get_symbol(signal.symbol)
+    spec = self._gateway.get_symbol_spec(symbol)
+    tick = self._gateway.get_tick(symbol)
+    if spec is None:
+      return self._risk_ceiling_rejection(signal, None, 0.0, None)
+    if tick is None:
+      return None
+    price = tick.ask if side == SIDE_LONG else tick.bid
+    if price <= 0:
+      return None
+    # The stop the order would really carry, as in open_position.
+    sl, _ = self._stop_validator.validate_stops(
+      spec, side, tick, signal.sl, signal.take_profit
+    )
+    return self._risk_ceiling_rejection(signal, spec, price, sl)
+
+  def _risk_ceiling_rejection(
+    self,
+    signal: SignalSchema,
+    spec: Optional[SymbolSpec],
+    price: float,
+    sl: Optional[float],
+    volume: Optional[float] = None,
+  ) -> Optional[str]:
+    """A reason to refuse sending *volume* lots for *signal*, else ``None``.
+    With no *volume* yet, it is the lot sizing would give.
+
+    The one rule behind :meth:`entry_risk_rejection` and the final check in
+    :meth:`open_position`. The intended lot reads the equity itself, so a sizing
+    that fell back to a minimum lot on a failed read is still judged.
+    """
+    max_ratio = self._config.forex_max_risk_ratio
+    if max_ratio <= 0:
+      return None
+    label = f"{signal.symbol} {signal.action.value}"
+    unverifiable = (
+      f"{label} rejected: the risk of this entry cannot be worked out ({{}}), so it "
+      "cannot be checked against FOREX_MAX_RISK_RATIO."
+    )
+    if spec is None:
+      return unverifiable.format("no symbol specification")
+    if not sl and not self._config.uses_payload_quantity(signal.use_equity_sizing):
+      return None
+    intended = self._intended_lot(signal, spec, price, sl)
+    if intended is None or intended <= 0:
+      return unverifiable.format("check equity, quantity, stop and tick value")
+
+    if volume is None:
+      volume = self._resolve_entry_volume(signal, spec, price, sl)
+    ratio = volume / intended
+    # The tolerance keeps a ratio that is exactly the limit on the allowed side.
+    if ratio <= max_ratio + 1e-9:
+      return None
+    return (
+      f"{label} rejected: the lot would be {volume:g} but the intended risk allows "
+      f"{intended:.4g}, {ratio:.1f}x the risk asked for and over the {max_ratio:g}x "
+      f"FOREX_MAX_RISK_RATIO limit (broker minimum lot {spec.volume_min:g})."
+    )
+
+  def _intended_lot(
+    self, signal: SignalSchema, spec: SymbolSpec, price: float, sl: Optional[float]
+  ) -> Optional[float]:
+    """The exact lot *signal* asks for, before the broker's step and limits, or
+    ``None`` when it cannot be worked out. Follows the same sizing mode as
+    :meth:`_resolve_entry_volume`."""
+    if self._config.uses_payload_quantity(signal.use_equity_sizing):
+      if not signal.quantity or spec.contract_size <= 0:
+        return None
+      return signal.quantity / spec.contract_size
+    capital = self._resolve_capital(
+      self._config.resolve_equity_sizing(signal.use_equity_sizing)
+    )
+    if capital is None or sl is None:
+      return None
+    risk = self._resolve_risk_percent(signal)[0] * signal.scale_quantity_factor()
+    return self._lot_sizer.unclamped_risk_lot(spec, price, sl, risk, capital)
+
+  def _resolve_risk_percent(self, signal: SignalSchema) -> Tuple[float, str]:
+    """Risk percentage for *signal* before scale-in, and where it came from."""
+    if self._config.use_custom_risk_percentage:
+      return self._config.risk_percentage, "config(custom)"
+    # A missing OR non-positive signal risk (upstream sends 0.0 when it has no
+    # opinion) means "unspecified": fall back to the configured RISK_PERCENTAGE.
+    # A literal 0% would otherwise zero risk_cash and floor every entry to the
+    # minimum lot regardless of CAPITAL/equity.
+    if signal.risk_percent is not None and signal.risk_percent > 0:
+      return signal.risk_percent, "signal"
+    return self._config.risk_percentage, "config"
+
   def _resolve_entry_volume(
     self,
     signal: SignalSchema,
@@ -324,17 +449,7 @@ class ForexExecutor:
       )
       return volume
 
-    if self._config.use_custom_risk_percentage:
-      risk = self._config.risk_percentage
-      risk_source = "config(custom)"
-    else:
-      # A missing OR non-positive signal risk (upstream sends 0.0 when it has no
-      # opinion) means "unspecified": fall back to the configured RISK_PERCENTAGE.
-      # A literal 0% would otherwise zero risk_cash and floor every entry to the
-      # minimum lot regardless of CAPITAL/equity.
-      use_signal_risk = signal.risk_percent is not None and signal.risk_percent > 0
-      risk = signal.risk_percent if use_signal_risk else self._config.risk_percentage
-      risk_source = "signal" if use_signal_risk else "config"
+    risk, risk_source = self._resolve_risk_percent(signal)
     # Scale-in: the broker's pre-scaled signal.quantity is ignored in risk mode,
     # so re-apply the scale-in factor here (1.0 for a normal entry). Sizing is
     # linear in risk, so scaling risk scales the resulting lot by the same factor.

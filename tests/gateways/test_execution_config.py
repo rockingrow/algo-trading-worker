@@ -89,3 +89,15 @@ def test_multi_positions_is_always_off_on_crypto():
 
 def test_multi_positions_defaults_to_off():
   assert ExecutionConfig.from_dict({}).allow_multi_positions_per_symbol is False
+
+
+# ── forex_max_risk_ratio ──────────────────────────────────────────────────── #
+
+
+def test_max_risk_ratio_crosses_from_the_settings_dict():
+  cfg = ExecutionConfig.from_dict({"forex_max_risk_ratio": 1.5})
+  assert cfg.forex_max_risk_ratio == 1.5
+
+
+def test_max_risk_ratio_defaults_to_off():
+  assert ExecutionConfig.from_dict({}).forex_max_risk_ratio == 0.0

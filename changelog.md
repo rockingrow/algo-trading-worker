@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **A risk ceiling for FOREX entries (`FOREX_MAX_RISK_RATIO`, off by default).** The broker's minimum lot is a floor sizing cannot go under, so a small account or a wide stop could turn a 4% risk into 40% with nothing but a normal-looking lot in the log. With the setting at `1.5`, an entry whose lot would risk more than 1.5 times what was asked for is rejected before it is sent: recorded as `REJECTED`, reported to the broker on `TRADE` and notified like any other rejected entry. While the ceiling is on, an entry whose risk cannot be worked out (equity unavailable, no symbol specification, no tick value) is rejected too, where it used to open the minimum lot. The order applies the ceiling again to the lot it is about to send, so a quote or equity that changed after the first check cannot slip through; a refusal there is notified as a failed entry. It covers lots sized from risk and lots converted from the payload `quantity`. Exits are never gated, and an entry sized from risk without a stop is not covered. Existing workers are unchanged until the variable is set in `.env`. See [Design decisions](docs/design-decisions.md).
+
 ## [1.3.3] - 2026-12-22
 
 ### Fixed

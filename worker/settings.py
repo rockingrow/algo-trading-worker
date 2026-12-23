@@ -1,3 +1,4 @@
+import math
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Annotated, Any, Optional
@@ -203,6 +204,27 @@ class ForexSettings(BaseSettings):
   # the isolation its position key assumes. See
   # ``ForexSignalProcessor._enforce_hedge_mode``.
   hedge_mode: bool = _opt(False, "FOREX_HEDGE_MODE", "forex_hedge_mode")
+  # Largest multiple of the intended risk an entry may carry. The broker's
+  # minimum lot is a floor sizing cannot go under, so on a small account an entry
+  # can risk many times RISK_PERCENTAGE; past this ratio it is rejected instead
+  # of placed (see ``ForexExecutor.entry_risk_rejection``). 0 (default) disables
+  # the check, so an existing worker trades as before until it is set.
+  max_risk_ratio: float = _opt(0.0, "FOREX_MAX_RISK_RATIO", "forex_max_risk_ratio")
+
+  @field_validator("max_risk_ratio")
+  @classmethod
+  def validate_max_risk_ratio(cls, v: float) -> float:
+    """Accept 0 (off) or a finite ratio of at least 1.
+
+    Below 1 an entry sized exactly as intended would be rejected, so the value is
+    a mistake (a percentage, most likely) and not a tight limit.
+    """
+    if v != 0 and not (math.isfinite(v) and v >= 1):
+      raise ValueError(
+        "FOREX_MAX_RISK_RATIO must be 0 (disabled) or at least 1: it is a "
+        "multiple of the intended risk, e.g. 1.5."
+      )
+    return v
 
 
 class CryptoSettings(BaseSettings):
