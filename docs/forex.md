@@ -135,6 +135,8 @@ notified loudly, because such a position may carry no stop.
 
 Risk-based entry sizing (`calculate_lot_size`) and lot-step rounding live in the `LotSizer` collaborator; `_resolve_entry_volume` invokes it internally during `open_position`.
 
+`entry_risk_rejection(signal)` sizes the entry the same way before it is sent and returns a reason to reject it when the lot would risk more than `FOREX_MAX_RISK_RATIO` times what was asked for. `open_position` applies the same rule to the lot it is about to send. See [Design decisions](design-decisions.md).
+
 ## FOREX weekend market-closed handling
 
 The FOREX market is closed from **Friday 22:00 UTC to Sunday 22:00 UTC**, when the broker's trade server is offline for its weekly maintenance. During this window MT5 legitimately reports "disconnected" — it is **not** a crash, and reconnecting cannot succeed until the market reopens. Left unchecked, the `forex-health` thread would treat it like a weekday outage and hammer the server every 15 s (up to 15 reconnect attempts, then `taskkill terminal64.exe` + relaunch + 15 more), flooding the logs and Telegram all weekend.

@@ -95,6 +95,27 @@ class LotSizer:
 
     return round(final_lot, 2) if spec.volume_step >= 0.01 else final_lot
 
+  @staticmethod
+  def unclamped_risk_lot(
+    spec: SymbolSpec,
+    entry_price: float,
+    sl_price: float,
+    risk_percent: float,
+    capital: float,
+  ) -> Optional[float]:
+    """The lot that risks exactly *risk_percent* of *capital* at the stop, before
+    any broker step or limit. ``None`` when the inputs cannot give one.
+
+    What :meth:`calculate_lot_size` returns is compared with this to see how much
+    the broker's minimum lot added to the risk.
+    """
+    if spec.tick_size <= 0 or spec.tick_value <= 0:
+      return None
+    risk_per_lot = abs(entry_price - sl_price) / spec.tick_size * spec.tick_value
+    if risk_per_lot <= 0:
+      return None
+    return capital * (risk_percent / 100.0) / risk_per_lot
+
   def convert_quantity_to_lots(
     self, spec: Optional[SymbolSpec], quantity: float
   ) -> float:

@@ -700,3 +700,205 @@ def test_entry_comment_without_a_uxid_is_empty(config):
   _, comment = _entry_comment_of(config, signal_uxid=None, signal_id="a-04")
 
   assert comment == ""
+
+
+# ── Risk ceiling (FOREX_MAX_RISK_RATIO) ───────────────────────────────────── #
+#
+# Sizing cannot go below the broker's minimum lot, so on a small account the lot
+# is lifted to it and the entry risks a multiple of the configured percentage.
+#
+# On the default spec one lot loses 100 per 1.00 of price. A LONG fills at the
+# 2000.0 ask, so the 1990.0 stop costs 1000 per lot and 2% of CAPITAL allows
+# capital * 0.02 / 1000 lots: 0.02 at 1000, 0.005 at 250.
+
+
+def _capped(config, capital=1000.0, ratio=1.5, **overrides):
+  return replace(config, capital=capital, forex_max_risk_ratio=ratio, **overrides)
+
+
+def test_an_entry_lifted_to_the_minimum_lot_is_refused_over_the_ceiling(config):
+  gw = FakePlatformGateway()
+  reason = _executor(_capped(config, capital=250.0), gw).entry_risk_rejection(
+    make_signal(SignalActionEnum.LONG)
+  )
+  assert "2.0x the risk asked for" in reason
+  assert "FOREX_MAX_RISK_RATIO" in reason
+  assert gw.placed == []
+
+
+def test_the_refusal_fits_the_brokers_comment_column(config):
+  """The reason is published as the position's comment, and brokers up to 1.4.0
+  lose a TRADE report whose comment is over 255 characters."""
+  reason = _executor(
+    _capped(config, capital=0.123456789, ratio=1.23456789)
+  ).entry_risk_rejection(make_signal(SignalActionEnum.SHORT, symbol="X" * 20, sl=2010))
+  assert len(reason) <= 255
+
+
+def test_a_normally_sized_entry_passes_the_ceiling(config):
+  ex = _executor(_capped(config))
+  assert ex.entry_risk_rejection(make_signal(SignalActionEnum.LONG)) is None
+
+
+def test_a_ratio_exactly_at_the_ceiling_passes(config):
+  """0.005 lots intended, 0.01 placed: exactly 2x."""
+  signal = make_signal(SignalActionEnum.LONG)
+  at_limit = _executor(_capped(config, capital=250.0, ratio=2.0))
+  below = _executor(_capped(config, capital=250.0, ratio=1.99))
+  assert at_limit.entry_risk_rejection(signal) is None
+  assert below.entry_risk_rejection(signal) is not None
+
+
+def test_the_ceiling_is_off_by_default_and_reads_nothing(config):
+  class _Unreadable(FakePlatformGateway):
+    def get_symbol_spec(self, symbol):
+      raise AssertionError("the broker must not be read while the ceiling is off")
+
+  ex = _executor(replace(config, capital=1.0), _Unreadable())
+  assert ex.entry_risk_rejection(make_signal(SignalActionEnum.LONG)) is None
+
+
+def test_the_ceiling_covers_a_lot_converted_from_the_payload_quantity(config):
+  """100 units per lot: 0.1 units is 0.001 lots, lifted ten times to 0.01."""
+  ex = _executor(_capped(config, use_account_equity=False))
+  lifted = make_signal(SignalActionEnum.LONG, quantity=0.1)
+  normal = make_signal(SignalActionEnum.LONG, quantity=5)
+  assert "10.0x" in ex.entry_risk_rejection(lifted)
+  assert ex.entry_risk_rejection(normal) is None
+
+
+def test_the_ceiling_uses_the_live_equity_when_equity_sizing_is_on(config):
+  gw = FakePlatformGateway(account={"balance": 250.0, "equity": 250.0})
+  ex = _executor(_capped(config, use_account_equity=True), gw)
+  assert "2.0x" in ex.entry_risk_rejection(make_signal(SignalActionEnum.LONG))
+
+
+def test_the_ceiling_applies_the_scale_in_factor(config):
+  """Half of a 0.02 lot is still a whole 0.01; half of a 0.01 lot is not."""
+  half = {"is_scale_position": True, "scaling": {"quantity": 0.5}}
+  signal = make_signal(SignalActionEnum.LONG, **half)
+  assert _executor(_capped(config)).entry_risk_rejection(signal) is None
+  small = _executor(_capped(config, capital=500.0))
+  assert "2.0x" in small.entry_risk_rejection(signal)
+
+
+def test_the_ceiling_measures_the_stop_the_broker_will_place(config):
+  """A stop widened to the broker's minimum distance costs more per lot, so the
+  lot that fits the risk is smaller than the signal's own stop suggests."""
+  signal = make_signal(SignalActionEnum.LONG, sl=1999.0)
+  cfg = _capped(config, capital=100.0)
+  near = FakePlatformGateway(spec=make_symbol_spec(stops_level=10))
+  far = FakePlatformGateway(spec=make_symbol_spec(stops_level=1000))
+  assert _executor(cfg, near).entry_risk_rejection(signal) is None
+  assert _executor(cfg, far).entry_risk_rejection(signal) is not None
+
+
+@pytest.mark.parametrize(
+  "gateway",
+  [
+    FakePlatformGateway(account={}),
+    FakePlatformGateway(account={"equity": 0.0}),
+    FakePlatformGateway(spec=make_symbol_spec(tick_value=0.0)),
+  ],
+  ids=["no-equity", "zero-equity", "no-tick-value"],
+)
+def test_an_entry_whose_risk_cannot_be_worked_out_is_refused(config, gateway):
+  """Sizing falls back to a minimum lot here, of a risk nobody knows."""
+  ex = _executor(_capped(config, use_account_equity=True), gateway)
+  reason = ex.entry_risk_rejection(make_signal(SignalActionEnum.LONG))
+  assert "cannot be worked out" in reason
+
+
+def test_an_entry_without_a_symbol_spec_is_refused(config):
+  gw = FakePlatformGateway()
+  gw._spec = None
+  reason = _executor(_capped(config), gw).entry_risk_rejection(
+    make_signal(SignalActionEnum.LONG)
+  )
+  assert "no symbol specification" in reason
+
+
+def test_the_ceiling_leaves_a_missing_quote_and_a_missing_stop_to_the_order(config):
+  no_quote = FakePlatformGateway(tick=Tick(bid=0.0, ask=0.0))
+  cfg = _capped(config, capital=1.0)
+  assert (
+    _executor(cfg, no_quote).entry_risk_rejection(make_signal(SignalActionEnum.LONG))
+    is None
+  )
+  no_stop = make_signal(SignalActionEnum.LONG, sl=None)
+  assert _executor(cfg).entry_risk_rejection(no_stop) is None
+
+
+def test_a_payload_entry_without_a_quantity_is_refused_with_a_reason(config):
+  ex = _executor(_capped(config, use_account_equity=False))
+  reason = ex.entry_risk_rejection(make_signal(SignalActionEnum.LONG, quantity=None))
+  assert "cannot be worked out" in reason
+
+
+# The entry guard and the order each read the quote and the equity, so the order
+# applies the ceiling again to the lot it is about to send.
+
+
+class _ScriptedGateway(FakePlatformGateway):
+  """Answers successive equity and quote reads from a list, repeating the last."""
+
+  def __init__(self, equities=(1000.0,), ticks=None):
+    super().__init__()
+    self._equities = list(equities)
+    self._ticks = list(ticks or [self._tick])
+
+  @staticmethod
+  def _next(values):
+    return values.pop(0) if len(values) > 1 else values[0]
+
+  def get_account(self):
+    equity = self._next(self._equities)
+    return None if equity is None else {"equity": equity}
+
+  def get_tick(self, symbol):
+    return self._next(self._ticks)
+
+
+def _guard_then_open(config, gateway):
+  ex = _executor(_capped(config, use_account_equity=True), gateway)
+  signal = make_signal(SignalActionEnum.LONG)
+  assert ex.entry_risk_rejection(signal) is None
+  return ex.open_position(signal)
+
+
+@pytest.mark.parametrize(
+  "gateway, reason",
+  [
+    (_ScriptedGateway(equities=[1000.0, 1000.0, None]), "cannot be worked out"),
+    (_ScriptedGateway(equities=[1000.0, 1000.0, 250.0]), "2.0x"),
+    # 100 of stop distance instead of 10: a tenth of the lot fits the risk.
+    (
+      _ScriptedGateway(
+        ticks=[Tick(bid=1999.5, ask=2000.0), Tick(bid=2089.5, ask=2090.0)]
+      ),
+      "5.0x",
+    ),
+    # Sizing loses the equity and falls back to 0.01 lot; the check reads it.
+    (_ScriptedGateway(equities=[1000.0, 1000.0, None, 250.0]), "2.0x"),
+  ],
+  ids=["equity-lost", "equity-dropped", "price-jumped", "sizing-fell-back"],
+)
+def test_the_order_is_refused_when_the_risk_changed_after_the_guard(
+  config, gateway, reason
+):
+  result = _guard_then_open(config, gateway)
+  assert result["success"] is False
+  assert reason in result["comment"]
+  assert gateway.placed == []
+
+
+def test_an_order_still_within_the_ceiling_is_placed(config):
+  gateway = _ScriptedGateway()
+  assert _guard_then_open(config, gateway)["success"] is True
+  assert [o["volume"] for o in gateway.placed] == [0.02]
+
+
+def test_the_order_ignores_the_ceiling_while_it_is_off(config):
+  gateway = _ScriptedGateway(equities=[None])
+  ex = _executor(replace(config, use_account_equity=True), gateway)
+  assert ex.open_position(make_signal(SignalActionEnum.LONG))["success"] is True

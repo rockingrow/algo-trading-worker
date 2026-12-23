@@ -5,16 +5,19 @@ shared `_process_message` algorithm runs identically regardless of market.
 """
 
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from helpers import make_signal
+from helpers import FakePlatformGateway, make_signal
 
 from worker.db.errors import PositionStoreUnavailableError
 from worker.gateways import processor as processor_module
 from worker.gateways import system_messages as system_module
 from worker.gateways.config import ExecutionConfig
+from worker.gateways.forex.executor import ForexExecutor
+from worker.gateways.market_strategy import ForexMarket
 from worker.gateways.processor import BaseSignalProcessor, parse_strategy_subjects
 from worker.schemas.cycle_schema import CycleOutcomeEnum, CycleStatusEnum
 from worker.schemas.job_schema import (
@@ -752,6 +755,87 @@ def test_entry_allowed_when_quote_is_close_to_the_signal():
   assert proc.db.rejected == []
   assert len(proc.db.inserted) == 1
   assert proc.notifications == ["filled:LONG:1"]
+
+
+def _risk_checking_handler(proc, check, result=None):
+  """A handler whose market answers the risk ceiling with *check*."""
+  seen = []
+  proc.handler = SimpleNamespace(
+    handle=lambda sig: seen.append(sig) or (result or {"success": True}),
+    strategy=SimpleNamespace(
+      entry_price=lambda sig: 2000.0, entry_risk_rejection=check
+    ),
+  )
+  return seen
+
+
+def test_entry_over_the_risk_ceiling_is_recorded_as_rejected():
+  """Through the REJECTED path, not as a failed order: only that one writes the
+  row the CDC publishes, so the broker learns the account did not take it."""
+  proc = FakeProcessor({"success": True, "ticket": 1})
+  seen = _risk_checking_handler(proc, lambda sig: "2.0x the risk asked for")
+
+  proc._process_message(
+    NatsSubjectEnum.SIGNAL, make_signal(SignalActionEnum.LONG).model_dump_json()
+  )
+
+  assert seen == []
+  assert proc.db.inserted == []
+  assert [r["comment"] for r in proc.db.rejected] == ["2.0x the risk asked for"]
+  assert proc.notifications == ["order_rejected:LONG:2.0x the risk asked for"]
+
+
+def test_the_risk_ceiling_is_wired_from_the_setting_to_the_executor(config):
+  """The real market strategy and executor: 2% of 250 allows half the minimum
+  lot, so the same signal is placed with the ceiling off and rejected with it."""
+  for ratio, placed in ((0.0, 1), (1.5, 0)):
+    cfg = replace(config, capital=250.0, forex_max_risk_ratio=ratio)
+    gateway = FakePlatformGateway()
+    executor = ForexExecutor(
+      gateway=gateway, config=cfg, strategy_magic_map={"strat-1": 12345}
+    )
+    market = ForexMarket(executor, cfg)
+    proc = FakeProcessor({"success": True, "ticket": 1})
+    proc.handler = SimpleNamespace(handle=market.entry, strategy=market)
+
+    proc._process_message(
+      NatsSubjectEnum.SIGNAL, make_signal(SignalActionEnum.LONG).model_dump_json()
+    )
+
+    assert len(gateway.placed) == placed
+    assert len(proc.db.rejected) == 1 - placed
+
+
+def test_entry_is_refused_when_the_risk_check_fails():
+  def check(sig):
+    raise RuntimeError("terminal gone")
+
+  proc = FakeProcessor({"success": True, "ticket": 1})
+  seen = _risk_checking_handler(proc, check)
+
+  proc._process_message(
+    NatsSubjectEnum.SIGNAL, make_signal(SignalActionEnum.LONG).model_dump_json()
+  )
+
+  assert seen == []
+  assert "risk check failed" in proc.db.rejected[0]["comment"]
+
+
+def test_exit_signal_is_not_gated_by_the_risk_ceiling():
+  def check(sig):
+    raise AssertionError("an exit must not be checked")
+
+  proc = FakeProcessor({"success": True, "ticket": 1})
+  seen = _risk_checking_handler(
+    proc, check, {"success": True, "ticket": 1, "price": 2050.0, "volume": 0.1}
+  )
+
+  proc._process_message(
+    NatsSubjectEnum.SIGNAL, make_signal(SignalActionEnum.TP2).model_dump_json()
+  )
+
+  assert len(seen) == 1
+  assert proc.db.rejected == []
 
 
 def test_exit_signal_not_gated_by_stale_guard():

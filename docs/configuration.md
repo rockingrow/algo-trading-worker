@@ -6,7 +6,7 @@ Configuration is grouped into nested `<specific>Settings` sub-models on the main
 | --- | --- | --- |
 | `LoggingSettings` | `settings.logging` | `notification_mode`, `log_level` |
 | `NatsSettings` | `settings.nats` | `url`, `token`, `subjects` |
-| `ForexSettings` | `settings.forex` | `platform`, MT5 `server`/`login`/`password`/`path`/`name` |
+| `ForexSettings` | `settings.forex` | `platform`, MT5 `server`/`login`/`password`/`path`/`name`, hedging toggles, `max_risk_ratio` |
 | `CryptoSettings` | `settings.crypto` | `exchange`, API keys, `hedge_mode`, leverage caps, … |
 | `StrategySettings` | `settings.strategy` | `slippage_deviation`, entry-drift limits, `magic_map`, TP1 overrides |
 | `RiskSettings` | `settings.risk` | `capital`, `risk_percentage`, `max_open_orders`, … |

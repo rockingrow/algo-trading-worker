@@ -49,6 +49,7 @@ FOREX_KEYS = (
   "FOREX_ALLOW_MULTI_STRATEGY_PER_SYMBOL",
   "FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL",
   "FOREX_HEDGE_MODE",
+  "FOREX_MAX_RISK_RATIO",
 )
 CRYPTO_KEYS = (
   "CRYPTO_EXCHANGE",
@@ -93,6 +94,10 @@ DESCRIPTIONS = {
   ),
   "FOREX_HEDGE_MODE": (
     "Require a HEDGING MT5 account — a netting account blocks worker startup"
+  ),
+  "FOREX_MAX_RISK_RATIO": (
+    "Reject an entry whose lot risks more than this many times the intended risk "
+    "(0 = off, e.g. 1.5)"
   ),
   "CRYPTO_EXCHANGE": "Crypto exchange gateway to use (currently BINANCE)",
   "CRYPTO_QUOTE_ASSET": "Quote asset appended to bare symbols (BTCUSD -> BTCUSDT)",

@@ -72,6 +72,15 @@ class BaseMarketStrategy(ABC):
     """
     return None
 
+  def entry_risk_rejection(self, signal: SignalSchema) -> Optional[str]:
+    """A reason to refuse *signal* because the position would risk more than the
+    market's own ceiling allows, or ``None`` to let it through.
+
+    Asked before the entry is sent, so a refusal is recorded and reported like
+    any other rejected entry. The default has no ceiling.
+    """
+    return None
+
   # ── Group 2: TP1 ─────────────────────────────────────────────────────── #
 
   @abstractmethod
@@ -193,6 +202,13 @@ class ExecutorBackedMarket(BaseMarketStrategy):
     if getter is None:
       return None
     return getter(signal)
+
+  def entry_risk_rejection(self, signal: SignalSchema) -> Optional[str]:
+    """Delegate the risk ceiling to an executor that has one."""
+    checker = getattr(self._executor, "entry_risk_rejection", None)
+    if checker is None:
+      return None
+    return checker(signal)
 
   # ── TP1 ──────────────────────────────────────────────────────────────── #
 
