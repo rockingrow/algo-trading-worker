@@ -5,7 +5,7 @@ Configuration is grouped into nested `<specific>Settings` sub-models on the main
 | Group | Access | Covers |
 | --- | --- | --- |
 | `LoggingSettings` | `settings.logging` | `notification_mode`, `log_level` |
-| `NatsSettings` | `settings.nats` | `url`, `token`, `subjects` |
+| `NatsSettings` | `settings.nats` | `url`, `user`, `token` — all three from the broker's operator (`/admin_worker_add`). `tls://` encrypts from the first byte, for a broker behind Tailscale Funnel or another TLS proxy. There is no list of strategies: the broker picks them |
 | `ForexSettings` | `settings.forex` | `platform`, MT5 `server`/`login`/`password`/`path`/`name`, hedging toggles, `max_risk_ratio` |
 | `CryptoSettings` | `settings.crypto` | `exchange`, API keys, `hedge_mode`, leverage caps, … |
 | `StrategySettings` | `settings.strategy` | `slippage_deviation`, entry-drift limits, `magic_map`, TP1 overrides |
@@ -13,7 +13,6 @@ Configuration is grouped into nested `<specific>Settings` sub-models on the main
 | `TelegramSettings` | `settings.telegram` | `enabled`, tokens, chat ids, error-log hook |
 | `DatabaseSettings` | `settings.database` | `file` |
 | `WebSettings` | `settings.web` | `host`, `port` |
-| `BrokerSettings` | `settings.broker` | `api_url`, `api_key` |
 
 `market_type` and the derived `account_id` stay at the top level (`settings.market_type` / `settings.account_id`).
 

@@ -6,18 +6,22 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 
 
 class SystemActionEnum(str, Enum):
-  # Inbound (broker → worker), broadcast on the shared SYSTEM subject: re-run
+  # Inbound (broker → worker), on this worker's own SYSTEM subject: re-run
   # per-symbol leverage init on a CEX after an admin changes the account's
   # leverage settings. This is the *runtime* path only — the connect-time push
   # rides in the WORKER_CONNECTED_ACK's ``crypto_leverage_init`` section, since
   # a request/reply inbox delivers exactly one message.
   CRYPTO_LEVERAGE_INIT = "CRYPTO_LEVERAGE_INIT"
-  # Inbound (broker → worker), broadcast on the shared SYSTEM subject: apply the
+  # Inbound (broker → worker), on this worker's own SYSTEM subject: apply the
   # account's settings after its owner changed one from the Telegram bot, or an
   # admin changed a broker-wide default, while this worker was already
   # connected. Same block and same code path as the ACK's ``settings`` section,
   # which is the connect-time half of the same flow.
   WORKER_SETTINGS_UPDATE = "WORKER_SETTINGS_UPDATE"
+  # Inbound (broker → worker): the operator changed which strategies this worker
+  # is sent, while it was connected. Same content as the ACK's ``strategies`` and
+  # ``strategy_magic_map`` sections.
+  WORKER_STRATEGIES_UPDATE = "WORKER_STRATEGIES_UPDATE"
   # Outbound (worker → broker): announced right after the worker connects to
   # NATS so the broker can push any initial config targeted at this worker.
   # Sent as a request/reply, not a broadcast — see worker.schemas.inbox_schema.
@@ -60,7 +64,7 @@ class WorkerSettingsSchema(BaseModel):
     :class:`~worker.schemas.inbox_schema.WorkerConnectedAckSchema`, re-pushed on
     every connect;
   * **runtime** — nested in :class:`SystemWorkerSettingsUpdateSchema` and
-    broadcast on the shared ``SYSTEM`` subject when an owner changes a value
+    sent on this worker's ``SYSTEM`` subject when an owner changes a value
     from the Telegram bot (or an admin changes a broker-wide default) after the
     worker is already connected.
 
@@ -143,12 +147,12 @@ def _salvage_settings(raw: Any, dropped: list[str]) -> Optional[WorkerSettingsSc
 
 
 class SystemWorkerSettingsUpdateSchema(SystemSchema):
-  """Standalone SYSTEM broadcast carrying the account's settings — the runtime
+  """Standalone SYSTEM message carrying the account's settings — the runtime
   counterpart of the ACK's ``settings`` section.
 
   Sent when an owner changes a value from the Telegram bot, or an admin changes
   a broker-wide default, after the handshake has already happened. The worker is
-  subscribed to ``SYSTEM`` for its whole lifetime, so a broadcast here always
+  subscribed to ``SYSTEM`` for its whole lifetime, so a message here always
   lands (unlike the one-shot request inbox), and ``account_id`` scopes it to a
   single worker.
 
@@ -187,7 +191,7 @@ class CryptoLeverageInitSchema(BaseModel):
     :class:`~worker.schemas.inbox_schema.WorkerConnectedAckSchema`, because the
     handshake's reply inbox delivers exactly one message;
   * **runtime** — flattened into :class:`SystemCryptoLeverageInitSchema` and
-    broadcast on the shared ``SYSTEM`` subject when an admin changes the
+    sent on this worker's ``SYSTEM`` subject when an admin changes the
     account's leverage settings after the worker is already connected.
 
   Both fields are optional overrides: omitted, each falls back to the worker's
@@ -200,14 +204,14 @@ class CryptoLeverageInitSchema(BaseModel):
 
 
 class SystemCryptoLeverageInitSchema(SystemSchema, CryptoLeverageInitSchema):
-  """Standalone SYSTEM broadcast asking a connected worker to re-run the
+  """Standalone SYSTEM message asking a connected worker to re-run the
   leverage-init pass — the runtime counterpart of the ACK's
   ``crypto_leverage_init`` section, carrying the same
   :class:`CryptoLeverageInitSchema` fields flattened into the envelope.
 
   Sent when an admin edits a sub-account's leverage cap or onboards new symbols,
   i.e. after the handshake has already happened. The worker is subscribed to
-  ``SYSTEM`` for its whole lifetime, so a broadcast here always lands (unlike the
+  ``SYSTEM`` for its whole lifetime, so a message here always lands (unlike the
   one-shot request inbox), and ``account_id`` scopes it to a single worker."""
 
   action: SystemActionEnum = SystemActionEnum.CRYPTO_LEVERAGE_INIT

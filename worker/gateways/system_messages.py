@@ -3,8 +3,8 @@ worker/gateways/system_messages.py
 ──────────────────────────────────
 SYSTEM subject handling for :class:`~worker.gateways.processor.BaseSignalProcessor`:
 the ``WORKER_CONNECTED`` handshake and its ACK (settings, strategy magics,
-market init, signal replay), plus the runtime ``WORKER_SETTINGS_UPDATE`` and
-market pushes.
+market init, signal replay), plus the runtime ``WORKER_SETTINGS_UPDATE``,
+``WORKER_STRATEGIES_UPDATE`` and market pushes.
 
 A mixin for the same reason as :mod:`worker.gateways.admin_commands`: the ACK
 mutates the processor's settings, executor and signal gate. The handshake is
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import random
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Optional
@@ -25,8 +26,8 @@ from pydantic import ValidationError
 from worker.db.errors import PositionStoreUnavailableError
 from worker.logger import get_logger
 from worker.schemas.inbox_schema import (
+  SystemWorkerStrategiesUpdateSchema,
   WorkerConnectedAckSchema,
-  WorkerConnectedErrorSchema,
   WorkerConnectedSchema,
   WorkerSettingsSchema,
 )
@@ -59,6 +60,11 @@ _HANDSHAKE_JITTER_MAX = 0.5  # seconds
 # (forwarded to Telegram via TelegramLogHandler) so an operator is alerted that
 # the broker looks unreachable rather than just transiently slow.
 _HANDSHAKE_ALERT_THRESHOLD = 3
+# How long to wait before asking again after the broker answered but did not
+# configure this worker. Long enough for an operator to act (the key is still
+# tied to another account, the crypto settings are missing) and short enough
+# that a database blip on the broker does not cost the session.
+_HANDSHAKE_REFUSED_RETRY = 30  # seconds
 
 
 def _seconds_since(ts: Optional[datetime], now: datetime) -> Optional[float]:
@@ -70,6 +76,12 @@ def _seconds_since(ts: Optional[datetime], now: datetime) -> Optional[float]:
   if ts.tzinfo is None:
     ts = ts.replace(tzinfo=timezone.utc)
   return (now - ts).total_seconds()
+
+
+def _strategies_label(strategies: Optional[list[str]]) -> str:
+  if strategies is None:
+    return "all strategies"
+  return ", ".join(strategies) or "no strategy"
 
 
 class SystemMessagesMixin:
@@ -85,8 +97,7 @@ class SystemMessagesMixin:
     subject's.
 
     This is the **runtime** half of the broker→worker config flow: the worker
-    stays subscribed to ``SYSTEM`` for its whole lifetime, so a broadcast here
-    always lands — which is what a setting changed *after* the handshake needs
+    stays subscribed for its whole lifetime, so a message here always lands — which is what a setting changed *after* the handshake needs
     (e.g. ``CRYPTO_LEVERAGE_INIT`` when an admin edits an account's leverage cap).
     Connect-time config takes the other half, the WORKER_CONNECTED_ACK, because a
     request reply inbox delivers exactly one message.
@@ -135,18 +146,18 @@ class SystemMessagesMixin:
   def _handle_system_action(self, action: SystemActionEnum, data: dict) -> None:
     """Dispatch a parsed SYSTEM ``action``. Default: log and ignore.
 
-    The base owns one runtime action, ``WORKER_SETTINGS_UPDATE``, because the
-    settings it carries are market-neutral — the same block both markets already
-    receive in their WORKER_CONNECTED_ACK. Everything else it manages (magic
-    map, signal replay) is connect-time only and arrives in that ACK. Markets
-    with a runtime action of their own override this hook and delegate to
-    ``super()`` for anything they don't recognise; CRYPTO handles
-    ``CRYPTO_LEVERAGE_INIT``. The base still sees the worker's own
-    ``WORKER_CONNECTED`` fanned back out on the shared subject, which lands here
-    and is ignored.
+    The base owns the two runtime actions that are market-neutral, each carrying
+    the same content both markets already receive in their WORKER_CONNECTED_ACK:
+    ``WORKER_SETTINGS_UPDATE`` and ``WORKER_STRATEGIES_UPDATE``. The signal replay
+    is connect-time only. Markets with a runtime action of their own override this
+    hook and delegate to ``super()`` for anything they don't recognise; CRYPTO
+    handles ``CRYPTO_LEVERAGE_INIT``.
     """
     if action == SystemActionEnum.WORKER_SETTINGS_UPDATE:
       self._apply_system_settings_update(data)
+      return
+    if action == SystemActionEnum.WORKER_STRATEGIES_UPDATE:
+      self._apply_strategies_update(data)
       return
     log.info(
       "[%s SYSTEM] No handler for action=%s — ignoring.",
@@ -190,6 +201,34 @@ class SystemMessagesMixin:
 
     self._apply_worker_settings(update.settings)
 
+  def _apply_strategies_update(self, data: dict) -> None:
+    """Apply a runtime ``WORKER_STRATEGIES_UPDATE``.
+
+    Open positions are not touched. On a strategy that was taken away the broker
+    stops sending entries and keeps sending the exits until nothing is open, so
+    all there is to do here is to know the magic numbers and tell the operator.
+    """
+    try:
+      update = SystemWorkerStrategiesUpdateSchema(**data)
+    except ValidationError as err:
+      log.error(
+        "[%s SYSTEM] WORKER_STRATEGIES_UPDATE envelope invalid: %s", self.name, err
+      )
+      return
+    for reason in update.dropped:
+      log.error("[%s SYSTEM] WORKER_STRATEGIES_UPDATE dropped %s", self.name, reason)
+    if update.strategy_magic_map is not None:
+      self._apply_strategy_magic_map(update.strategy_magic_map)
+    label = _strategies_label(update.strategies)
+    if label == self._strategies_shown:
+      # Only the magic numbers changed: nothing the operator has to know.
+      return
+    self._strategies_shown = label
+    log.warning("[%s SYSTEM] The broker now sends this worker: %s", self.name, label)
+    self.ctx.channel_notifier.send_message(
+      self.presenter.strategies_changed(label, self._current_footer())
+    )
+
   def _worker_connected_payload(self) -> Optional[str]:
     """Build the WORKER_CONNECTED handshake JSON, or None if this worker has no
     identity yet (no account_id → nothing for the broker to target)."""
@@ -200,7 +239,6 @@ class SystemMessagesMixin:
       account_id=account_id,
       market=self._market_type,
       gateway=self._gateway_value,
-      strategies=self._subscribed_strategies(),
     ).model_dump_json()
 
   def _announce_worker_connected(self) -> None:
@@ -247,7 +285,7 @@ class SystemMessagesMixin:
         self._announce_pending = False
 
   def _announce_once(self) -> None:
-    """Request/reply a SYSTEM ``WORKER_CONNECTED`` so the broker can push any
+    """Request/reply a ``WORKER_CONNECTED`` so the broker can push any
     initial config targeted at this worker. Waits for the SYSTEM subscription to
     be live first — NATS core does not replay, so a reply arriving before we are
     subscribed would be lost.
@@ -256,12 +294,14 @@ class SystemMessagesMixin:
     ``WORKER_CONNECTED_ERROR``), so a timeout means the
     broker genuinely didn't get it. The handshake is idempotent and mandatory
     before trading (crypto needs ``default_leverage``), so this blocks and
-    retries with backoff until it succeeds rather than giving up.
+    retries with backoff until the broker answers rather than giving up. An
+    answer that configures nothing is asked for again in the background
+    (:meth:`_handshake_failed`), so that the worker can listen meanwhile.
 
     The outbound payload is logged at DEBUG before the request is sent, mirroring
     the reply-side logging in :meth:`_handle_worker_connected_response` — the INFO
-    line below only prints ``account_id``, so seeing ``market``/``gateway``/
-    ``strategies`` the worker actually announced requires ``LOG_LEVEL=DEBUG``.
+    line below only prints ``account_id``, so seeing the ``market``/``gateway`` the
+    worker actually announced requires ``LOG_LEVEL=DEBUG``.
     """
     payload = self._worker_connected_payload()
     if payload is None:
@@ -273,7 +313,7 @@ class SystemMessagesMixin:
       return
     if self.subscriber is not None and not self.subscriber.wait_subscribed(timeout=10):
       log.warning(
-        "[%s Process] SYSTEM subscription not confirmed within timeout — "
+        "[%s Process] Subscription not confirmed within timeout — "
         "announcing WORKER_CONNECTED anyway (reply may be missed).",
         self.name,
       )
@@ -288,7 +328,7 @@ class SystemMessagesMixin:
     while True:
       try:
         raw_response = self.publisher.request(
-          NatsSubjectEnum.SYSTEM, payload, timeout=_HANDSHAKE_TIMEOUT
+          NatsSubjectEnum.HANDSHAKE, payload, timeout=_HANDSHAKE_TIMEOUT
         )
       except Exception as exc:
         delay = _HANDSHAKE_BACKOFF[min(attempt, len(_HANDSHAKE_BACKOFF) - 1)]
@@ -312,21 +352,58 @@ class SystemMessagesMixin:
       # Applied under the pipeline lock: the ACK may replay signals, and this can
       # be the reconnect thread while the listener is executing one.
       with self._pipeline_lock:
-        self._handle_worker_connected_response(raw_response)
+        reason = self._handle_worker_connected_response(raw_response)
+        if reason is not None:
+          self._handshake_failed(reason)
       return
 
-  def _handle_worker_connected_response(self, raw: str) -> None:
-    """Dispatch the broker's reply to WORKER_CONNECTED.
+  def _handshake_failed(self, reason: str) -> None:
+    """The broker answered, but this worker is not configured. Ask again later.
+
+    Until the first ACK the worker opens nothing: it has no magic numbers or
+    leverage, and the broker may have refused its key for this very account,
+    while signals keep coming on the login's subject. Its jobs wait as well
+    (``start_market_jobs``). A worker configured earlier in this session keeps
+    trading on what it was given.
+    """
+    # Said loudly once per reason: ERROR lines are forwarded to Telegram.
+    log_fn = log.warning if reason == self._handshake_error else log.error
+    self._handshake_error = reason
+    log_fn(
+      "[%s Process] The broker did not configure this worker: %s. %s Asking again "
+      "in %ds.",
+      self.name,
+      reason,
+      "Trading on with the earlier configuration."
+      if self._configured
+      else "No position is opened until it does.",
+      _HANDSHAKE_REFUSED_RETRY,
+    )
+    self._cancel_handshake_retry()
+    self._handshake_retry = threading.Timer(
+      _HANDSHAKE_REFUSED_RETRY, self._announce_worker_connected
+    )
+    self._handshake_retry.daemon = True
+    self._handshake_retry.start()
+
+  def _cancel_handshake_retry(self) -> None:
+    if self._handshake_retry is not None:
+      self._handshake_retry.cancel()
+      self._handshake_retry = None
+
+  def _handle_worker_connected_response(self, raw: str) -> Optional[str]:
+    """Dispatch the broker's reply to WORKER_CONNECTED. Returns why it leaves
+    this worker without a configuration, or None when it was applied.
 
     ``WORKER_CONNECTED_ACK`` is the normal reply and carries this worker's whole
     connect-time config in one payload (see
     :class:`~worker.schemas.inbox_schema.WorkerConnectedAckSchema`) — a NATS
     request inbox delivers only the first message, so the broker cannot split it
     across several sends.
-    ``WORKER_CONNECTED_ERROR`` is logged for operator attention — it signals a
-    broker-side config problem (e.g. missing settings), which a retry cannot fix.
-    Those two are the only valid replies; anything else means the broker answered
-    with something this worker has no contract for.
+    ``WORKER_CONNECTED_ERROR`` says why there is none: a refused key, missing
+    broker settings, or a database the broker could not read. Those two are the
+    only valid replies; anything else means the broker answered with something
+    this worker has no contract for.
 
     The raw reply is logged at DEBUG first, before anything is parsed. A reply
     arrives on the request's private inbox, so it never passes through
@@ -340,29 +417,35 @@ class SystemMessagesMixin:
       action = SystemActionEnum(data.get("action"))
     except (json.JSONDecodeError, ValueError) as err:
       log.error("[%s Process] WORKER_CONNECTED reply parse error: %s", self.name, err)
-      return
+      return "its reply could not be read"
 
     if action == SystemActionEnum.WORKER_CONNECTED_ERROR:
-      error = WorkerConnectedErrorSchema(**data)
-      log.error(
-        "[%s Process] WORKER_CONNECTED_ERROR: %s",
-        self.name,
-        error.reason or "(no reason given)",
-      )
-      return
+      return str(data.get("reason") or "(no reason given)")
 
     if action == SystemActionEnum.WORKER_CONNECTED_ACK:
-      self._apply_worker_connected_ack(data)
-      return
+      try:
+        reason = self._apply_worker_connected_ack(data)
+      except Exception as exc:
+        # Often on a thread of its own, where nobody else would hear of it.
+        log.warning(
+          "[%s Process] WORKER_CONNECTED_ACK could not be applied",
+          self.name,
+          exc_info=exc,
+        )
+        reason = f"its configuration could not be applied ({exc})"
+      self._start_due_jobs()
+      return reason
 
     log.error(
       "[%s Process] Unexpected WORKER_CONNECTED reply action=%s — ignoring.",
       self.name,
       getattr(action, "value", action),
     )
+    return "it sent something else than a configuration"
 
-  def _apply_worker_connected_ack(self, data: dict) -> None:
-    """Apply the config carried by a ``WORKER_CONNECTED_ACK``.
+  def _apply_worker_connected_ack(self, data: dict) -> Optional[str]:
+    """Apply the config carried by a ``WORKER_CONNECTED_ACK``. Returns why it
+    could not be, if so.
 
     ``settings`` is restored first, before anything can act on it: it carries the
     signal-execution gate, and the replay further down this same method runs
@@ -399,7 +482,7 @@ class SystemMessagesMixin:
       log.error(
         "[%s Process] WORKER_CONNECTED_ACK envelope invalid: %s", self.name, err
       )
-      return
+      return "its configuration could not be read"
 
     for reason in ack.dropped:
       log.error("[%s Process] WORKER_CONNECTED_ACK dropped %s", self.name, reason)
@@ -416,12 +499,14 @@ class SystemMessagesMixin:
           "[%s Process] WORKER_CONNECTED_ACK — handshake complete, no init config needed.",
           self.name,
         )
-      return
+      self._accepted(ack)
+      return None
 
     log.info(
-      "[%s Process] WORKER_CONNECTED_ACK — handshake complete | settings=%s magics=%s "
-      "leverage=%s replay=%d",
+      "[%s Process] WORKER_CONNECTED_ACK — handshake complete | strategies=%s "
+      "settings=%s magics=%s leverage=%s replay=%d",
       self.name,
+      _strategies_label(ack.strategies),
       "yes" if ack.settings is not None else "-",
       "-" if ack.strategy_magic_map is None else len(ack.strategy_magic_map),
       "yes" if ack.crypto_leverage_init is not None else "-",
@@ -431,6 +516,7 @@ class SystemMessagesMixin:
       self._apply_worker_settings(ack.settings)
     if ack.strategy_magic_map is not None:
       self._apply_strategy_magic_map(ack.strategy_magic_map)
+    self._accepted(ack)
     self._apply_market_init(ack)
     if ack.retry_signals:
       blocked = self._replay_blocked_reason()
@@ -443,8 +529,26 @@ class SystemMessagesMixin:
           len(ack.retry_signals),
           blocked,
         )
-        return
+        return None
       self._apply_retry_signals(ack.retry_signals)
+    return None
+
+  def _accepted(self, ack: WorkerConnectedAckSchema) -> None:
+    """The broker's answer is in place: signals may run and jobs may start.
+
+    Called once the settings and magic numbers are applied, because the jobs lean
+    on those: a reconciler without them books live positions as closed. Before
+    the replay, whose signals go through the same gate as live ones; the pipeline
+    lock keeps those out meanwhile.
+    """
+    if ack.strategy_magic_map is None and not self._configured:
+      # Nothing usable came. The numbers of what is open are on record here.
+      current = self.settings.get("strategy_magic_map") or {}
+      if self._magics_of_open_positions(current).items() - current.items():
+        self._apply_strategy_magic_map(dict(current))
+    self._configured = True
+    self._handshake_error = None
+    self._strategies_shown = _strategies_label(ack.strategies)
 
   def _apply_worker_settings(self, settings: WorkerSettingsSchema) -> None:
     """Restore the runtime toggles the broker pushed in the ACK's ``settings``
@@ -526,41 +630,80 @@ class SystemMessagesMixin:
     """
 
   def _apply_strategy_magic_map(self, pushed: dict[str, int]) -> None:
-    """Store the broker's per-strategy magic map (from the WORKER_CONNECTED_ACK)
-    into the live settings, replacing the legacy ``STRATEGY_MAGIC_MAP`` .env
-    value, so the executor and :class:`PositionCDC` resolve magics from it exactly
-    as before. An empty map clears the worker's magics.
+    """Store the broker's per-strategy magic map into the live settings, so the
+    executor and :class:`PositionCDC` resolve magics from it.
 
-    Only entries for strategies this worker actually subscribes to (its
-    ``NATS_SUBJECTS`` minus the control subjects) are kept — the map is scoped to
-    this worker so it never claims a magic for a strategy it does not trade.
+    The map replaces the one before, except that a strategy with a position open
+    here keeps the number that position was opened under, whether the broker
+    dropped the strategy or gave it another number: under any other one the
+    position can be neither recognised nor closed. The broker's map is applied in
+    full once those positions are closed (:meth:`_reapply_magic_map`).
 
-    The ACK is answered during ``connect()``, before ``start_market_jobs()``
-    builds the CDC / close-detection jobs, so those jobs read the freshly-stored
-    map. The already-built executor is updated in place via
-    :meth:`_set_executor_magic_map` so magic resolution and ``owned_magics()``
-    reflect the push immediately.
+    It arrives in the WORKER_CONNECTED_ACK and again whenever the operator changes
+    the map or this worker's strategies, by which time the jobs are running. They
+    hold on to the settings' dict, so it is changed in place; the executor keeps a
+    copy and is given the new one through :meth:`_set_executor_magic_map`.
     """
-    subscribed = set(self._subscribed_strategies())
-    mapping = {
-      strategy: magic for strategy, magic in pushed.items() if strategy in subscribed
+    current = self.settings.setdefault("strategy_magic_map", {})
+    kept = {
+      strategy: magic
+      for strategy, magic in self._magics_of_open_positions(current).items()
+      if pushed.get(strategy) != magic
     }
-    ignored = sorted(set(pushed) - subscribed)
-    if ignored:
-      log.warning(
-        "[%s SYSTEM] strategy_magic_map: ignoring %d entr%s for strategies this "
-        "worker does not subscribe to: %s",
+    mapping = dict(kept)
+    for strategy, magic in pushed.items():
+      if strategy in kept:
+        continue
+      if magic in kept.values():
+        # Two strategies on one number could close each other's positions. Its
+        # signals are answered with this reason (_unknown_strategy_reason).
+        log.warning(
+          "[%s SYSTEM] strategy_magic_map: %s has to wait, its number %s is still "
+          "in use by an open position",
+          self.name,
+          strategy,
+          magic,
+        )
+        continue
+      mapping[strategy] = magic
+    if kept:
+      log.info(
+        "[%s SYSTEM] strategy_magic_map: keeping the number of %s, still open here",
         self.name,
-        len(ignored),
-        "y" if len(ignored) == 1 else "ies",
-        ", ".join(ignored),
+        ", ".join(sorted(kept)),
       )
-
-    self.settings["strategy_magic_map"] = mapping
+    self._magic_map_due = dict(pushed) if kept else None
+    # Added first, removed after: the CDC thread reads this dict meanwhile.
+    current.update(mapping)
+    for strategy in [name for name in current if name not in mapping]:
+      del current[strategy]
     self._set_executor_magic_map(mapping)
     log.info(
       "[%s SYSTEM] strategy_magic_map applied | strategies=%d", self.name, len(mapping)
     )
+
+  def _reapply_magic_map(self) -> None:
+    """Try again the part of the broker's map that open positions held back."""
+    if self._magic_map_due is not None:
+      self._apply_strategy_magic_map(self._magic_map_due)
+
+  def _magics_of_open_positions(self, current: dict[str, int]) -> dict[str, int]:
+    """The number each strategy's open position was opened under, from its row; a
+    row without one goes by *current*. All of *current* when the store cannot
+    say, because any of them may be open."""
+    try:
+      rows = self.ctx.db_service.get_open_positions_for_flat()
+    except PositionStoreUnavailableError:
+      return dict(current)
+    magics: dict[str, int] = {}
+    for row in rows:
+      strategy = row.get("strategy")
+      magic = row.get("strategy_code")
+      if magic is None:
+        magic = current.get(strategy)
+      if strategy and magic is not None:
+        magics.setdefault(strategy, int(magic))
+    return magics
 
   def _set_executor_magic_map(self, mapping: dict) -> None:  # noqa: B027 - optional hook
     """Propagate an updated strategy→magic map to the already-built executor.

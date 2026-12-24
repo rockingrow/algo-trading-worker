@@ -7,27 +7,19 @@ from typing import Callable, Generator, Optional
 from worker.icons import BROKER, DISCONNECTED, RETRYING
 from worker.logger import get_logger
 from worker.nats_client import NatsClient
-from worker.schemas.nats_schema import NatsSubjectEnum
+from worker.schemas.nats_schema import (
+  NatsSubjectEnum,
+  kind_of,
+  listening_subjects,
+  publishing_subject,
+)
 from worker.settings import settings
 from worker.utils.logging import get_footer
 
 logger = get_logger("worker.nats_service")
 
-_Subject = str | NatsSubjectEnum
-
-
-def _subject_str(s: _Subject) -> str:
-  """The wire name of a subject, as a plain ``str``.
-
-  ``NatsSubjectEnum`` mixes in ``str``, so an ``isinstance`` check cannot tell a
-  member apart from a strategy name and would hand the member straight through.
-  nats-py formats the subject into its SUB line with an f-string, and on Python
-  3.11+ that prints ``NatsSubjectEnum.SYSTEM`` — a valid subject the server
-  accepts without complaint, leaving the worker deaf to SYSTEM and ADMIN. The
-  enum guards its own formatting too (see ``worker.schemas.nats_schema``); this
-  unwraps it here as well so what leaves this module is never an enum member.
-  """
-  return s.value if isinstance(s, NatsSubjectEnum) else s
+# What nats-py reports when the server turns the login away.
+_REFUSED_LOGIN = "authorization violation"
 
 
 class _CallbackDedup:
@@ -63,33 +55,37 @@ def _connection_name(account_id: Optional[str]) -> Optional[str]:
 
 
 class NATSSubscriber:
-  """NATS subscriber that listens on configured subjects and enqueues messages to an internal queue for synchronous consumption via listen()."""
+  """Listens on this worker's subjects and queues what arrives, each message with
+  its kind, for synchronous consumption via listen()."""
 
   def __init__(
     self,
     url: str,
-    subjects: list[_Subject],
-    publish_subjects: list[NatsSubjectEnum] | None = None,
-    token: Optional[str] = None,
+    user: str,
+    token: str,
     account_id: Optional[str] = None,
     account_footer_fn: Optional[Callable[[], str]] = None,
     enqueue_fn: Optional[Callable[[str], None]] = None,
   ):
     self.url = url
-    self.subjects = subjects
-    self.publish_subjects = publish_subjects or []
+    self.user = user
+    self.subjects = listening_subjects(user)
     self._account_footer_fn = account_footer_fn
     self._enqueue_fn = enqueue_fn
     # Set once the NATS subscriptions are live. A WORKER_CONNECTED handshake must
     # wait on this before publishing: NATS core does not replay, so the broker's
     # reply would be lost if we announced before the SYSTEM subscription existed.
     self._subscribed = threading.Event()
-    self._msg_queue: queue.Queue[tuple[_Subject, str]] = queue.Queue()
+    self._msg_queue: queue.Queue[tuple[NatsSubjectEnum, str]] = queue.Queue()
+    # The server is turning this worker's key away. Said once, not on each of the
+    # retries, and cleared when a connection succeeds.
+    self._login_refused = False
     self._footer = get_footer(account_footer_fn)
     self._dedup = _CallbackDedup()
     self._client = NatsClient(
       url=url,
       token=token,
+      user=user,
       name=_connection_name(account_id),
       error_cb=self._on_error,
       disconnected_cb=self._on_disconnect,
@@ -103,9 +99,30 @@ class NATSSubscriber:
       self._enqueue_fn(message_text)
 
   async def _on_error(self, e) -> None:
+    if _REFUSED_LOGIN in str(e).lower():
+      self._report_refused_login()
+      return
     if self._dedup.is_duplicate(f"error:{e!r}"):
       return
     logger.error("NATS error: %r", e)
+
+  def _report_refused_login(self) -> None:
+    """Say what a refused login means: retrying cannot fix it, a person can."""
+    if self._login_refused:
+      return
+    self._login_refused = True
+    logger.error(
+      "The broker refused worker '%s': its key is wrong or has been revoked. Ask "
+      "the broker's operator for a new one and put it in NATS_TOKEN. No signal, "
+      "TP, SL or FLAT arrives until then; open positions stay open.",
+      self.user,
+    )
+    self._notify(
+      f"<pre>{DISCONNECTED} [Refused] NATS Broker\nWorker: {self.user}\n"
+      "Its key is wrong or has been revoked. No signal, TP, SL or FLAT arrives "
+      "until the broker's operator gives you a new NATS_TOKEN. Open positions "
+      f"stay open: check them yourself.{self._footer}</pre>"
+    )
 
   async def _on_disconnect(self) -> None:
     if self._dedup.is_duplicate("disconnect"):
@@ -116,43 +133,31 @@ class NATSSubscriber:
     )
 
   async def _on_reconnect(self) -> None:
+    self._login_refused = False
     logger.info("NATS reconnected to %s", self.url)
     self._notify(
       f"<pre>{BROKER} [Connected] NATS Worker to Broker\nEndpoint: {self.url}{self._footer}</pre>"
     )
 
   def connect(self) -> None:
-    subject_names = [_subject_str(s) for s in self.subjects]
-    publish_subject_names = [_subject_str(s) for s in self.publish_subjects]
-
     async def body(nc, stop_event) -> None:
-      pub_line = (
-        f"\nPublishing Subjects: {', '.join(publish_subject_names)}"
-        if publish_subject_names
-        else ""
-      )
+      self._login_refused = False
       self._notify(
-        f"<pre>{BROKER} [Connected] NATS Worker to Broker\nEndpoint: {self.url}\nListening Subjects: {', '.join(subject_names)}{pub_line}{self._footer}</pre>"
+        f"<pre>{BROKER} [Connected] NATS Worker to Broker\nEndpoint: {self.url}\nWorker: {self.user}{self._footer}</pre>"
       )
-      logger.info(
-        "Connected to NATS at %s, listening=[%s] publishing=[%s]",
-        self.url,
-        ", ".join(subject_names),
-        ", ".join(publish_subject_names),
-      )
+      logger.info("Connected to NATS at %s as worker '%s'", self.url, self.user)
 
       async def message_handler(msg):
-        try:
-          subject: _Subject = NatsSubjectEnum(msg.subject)
-        except ValueError:
-          subject = msg.subject
-        self._msg_queue.put((subject, msg.data.decode()))
+        kind = kind_of(msg.subject)
+        if kind is None:
+          logger.warning("Ignoring a message of unknown kind on %s", msg.subject)
+          return
+        self._msg_queue.put((kind, msg.data.decode()))
 
       subs = [
-        await nc.subscribe(_subject_str(subject), cb=message_handler)
-        for subject in self.subjects
+        await nc.subscribe(subject, cb=message_handler) for subject in self.subjects
       ]
-      logger.info("Subscribed to NATS subjects: [%s]", ", ".join(subject_names))
+      logger.info("Subscribed to NATS subjects: [%s]", ", ".join(self.subjects))
       # Subscriptions are registered on the server now — safe to announce.
       self._subscribed.set()
 
@@ -175,18 +180,19 @@ class NATSSubscriber:
     logger.info("NATS subscriber stop requested. Closing...")
     self._client.stop()
 
-  def listen(self, stop_event=None) -> Generator[tuple[_Subject, str], None, None]:
+  def listen(
+    self, stop_event=None
+  ) -> Generator[tuple[NatsSubjectEnum, str], None, None]:
     logger.info(
-      "Started listening for NATS messages on subjects: %s",
-      ", ".join(_subject_str(s) for s in self.subjects),
+      "Started listening for NATS messages on subjects: %s", ", ".join(self.subjects)
     )
     while not self._client._stop_event.is_set():
       if stop_event is not None and stop_event.is_set():
         return
       try:
-        subject, raw = self._msg_queue.get(timeout=0.5)
-        logger.debug("Received NATS message on %s: %s", _subject_str(subject), raw)
-        yield subject, raw
+        kind, raw = self._msg_queue.get(timeout=0.5)
+        logger.debug("Received NATS message %s: %s", kind.value, raw)
+        yield kind, raw
       except queue.Empty:
         continue
       except Exception as err:
@@ -201,19 +207,20 @@ class NATSPublisher:
   def __init__(
     self,
     url: str,
-    publish_subjects: list[NatsSubjectEnum],
-    token: Optional[str] = None,
+    user: str,
+    token: str,
     account_id: Optional[str] = None,
     on_reconnect: Optional[Callable[[], None]] = None,
   ):
     self.url = url
-    self.publish_subjects = publish_subjects
+    self.user = user
     self._on_reconnect_callback = on_reconnect
     self._send_queue: queue.Queue[tuple[str, bytes]] = queue.Queue()
     self._dedup = _CallbackDedup()
     self._client = NatsClient(
       url=url,
       token=token,
+      user=user,
       name=_connection_name(account_id),
       error_cb=self._on_error,
       disconnected_cb=self._on_disconnect,
@@ -250,13 +257,10 @@ class NATSPublisher:
       logger.exception("NATS publisher on_reconnect callback failed: %s", exc)
 
   def connect(self) -> None:
-    subject_names = [s.value for s in self.publish_subjects]
-    logger.info("Starting NATS publisher for subjects: %s", subject_names)
+    logger.info("Starting NATS publisher for worker '%s'", self.user)
 
     async def body(nc, stop_event) -> None:
-      logger.info(
-        "NATS publisher connected to %s, publish_subjects=%s", self.url, subject_names
-      )
+      logger.info("NATS publisher connected to %s", self.url)
       while not stop_event.is_set():
         try:
           subject, payload = self._send_queue.get_nowait()
@@ -274,7 +278,7 @@ class NATSPublisher:
 
   def publish(self, subject: NatsSubjectEnum, data: str) -> None:
     """Thread-safe: enqueue a message to be published asynchronously."""
-    self._send_queue.put((subject.value, data.encode()))
+    self._send_queue.put((publishing_subject(subject, self.user), data.encode()))
 
   def publish_confirmed(
     self, subject: NatsSubjectEnum, data: str, timeout: float = 5.0
@@ -303,7 +307,7 @@ class NATSPublisher:
       raise ConnectionError("NATS publisher is not connected")
 
     async def _publish_and_flush() -> None:
-      await nc.publish(subject.value, data.encode())
+      await nc.publish(publishing_subject(subject, self.user), data.encode())
       await nc.flush(timeout=timeout)
 
     future = asyncio.run_coroutine_threadsafe(_publish_and_flush(), loop)
@@ -329,7 +333,10 @@ class NATSPublisher:
     if loop is None or nc is None:
       raise ConnectionError("NATS publisher is not connected")
     future = asyncio.run_coroutine_threadsafe(
-      nc.request(subject.value, data.encode(), timeout=timeout), loop
+      nc.request(
+        publishing_subject(subject, self.user), data.encode(), timeout=timeout
+      ),
+      loop,
     )
     msg = future.result(timeout=timeout + 5)
     return msg.data.decode()

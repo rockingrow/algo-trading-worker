@@ -336,6 +336,16 @@ class BaseMessagePresenter:
     )
 
   @staticmethod
+  def strategies_changed(strategies: str, footer: str) -> str:
+    """The broker's operator changed which strategies this worker is sent."""
+    return _box(
+      f"{SUCCESS} <b>Strategies Changed</b>\n\n"
+      f"This worker now receives: <b>{html.escape(strategies)}</b>.\n"
+      f"Open positions are unaffected and still get their TP, SL and FLAT.\n"
+      f"{_DIVIDER}\n{footer}"
+    )
+
+  @staticmethod
   def order_rejected(signal: SignalSchema, reason: str, footer: str) -> str:
     """An entry that was blocked by a worker-side policy (e.g. MAX_OPEN_ORDERS)
     and therefore never sent to the broker. Market-agnostic (symbol/strategy/
