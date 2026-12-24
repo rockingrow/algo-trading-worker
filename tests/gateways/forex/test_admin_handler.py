@@ -107,7 +107,6 @@ class _FakeProc:
   _handle_admin_flat = BaseSignalProcessor._handle_admin_flat
   _flat_targets_this_worker = BaseSignalProcessor._flat_targets_this_worker
   _close_live_positions_for_flat = BaseSignalProcessor._close_live_positions_for_flat
-  _configured = True
   _reconcile_flat_db = BaseSignalProcessor._reconcile_flat_db
   _log_flat_event = BaseSignalProcessor._log_flat_event
   _notify_cycle_or_send = BaseSignalProcessor._notify_cycle_or_send

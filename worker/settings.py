@@ -1,11 +1,12 @@
 import math
-import re
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Annotated, Any, Optional
 
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from worker.schemas.nats_schema import NatsSubjectEnum
 
 
 class MarketTypeEnum(str, Enum):
@@ -37,6 +38,10 @@ class ForexPlatformEnum(str, Enum):
   MT5 = "MT5"
 
 
+NATS_REQUIRED_LISTENING_SUBJECTS: set[NatsSubjectEnum] = {
+  NatsSubjectEnum.ADMIN,
+  NatsSubjectEnum.SYSTEM,
+}
 WATCHDOG_INTERVAL = 10  # seconds
 # Maximum age (seconds, against the signal's own timestamp) a signal replayed in
 # the WORKER_CONNECTED_ACK may still be executed at. Older replays are dropped so
@@ -118,6 +123,7 @@ _FLAT_GROUPS = (
   "telegram",
   "database",
   "web",
+  "broker",
 )
 
 
@@ -133,31 +139,13 @@ class LoggingSettings(BaseSettings):
 
 
 class NatsSettings(BaseSettings):
-  """NATS connection: the address and the login the broker's operator hands out.
-
-  Which strategies this worker trades is not here. The operator picks them on the
-  broker, and can change them while the worker runs.
-  """
+  """NATS connection + subscriptions."""
 
   model_config = _GROUP_CONFIG
 
   url: str = _req("NATS_URL", "nats_url")
-  # The worker's name on the broker, also a token in its NATS subjects.
-  user: str = _req("NATS_USER", "nats_user")
-  token: SecretStr = _req("NATS_TOKEN", "nats_token")
-
-  @model_validator(mode="after")
-  def _validate_login(self):
-    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,31}", self.user):
-      raise ValueError(
-        "NATS_USER must be the worker name the broker's operator gave you "
-        "(a-z, 0-9, _ and -). A worker no longer connects with a shared token."
-      )
-    if not self.token.get_secret_value():
-      raise ValueError(
-        "NATS_TOKEN must be the key the broker's operator gave you with NATS_USER."
-      )
-    return self
+  token: Optional[SecretStr] = _opt(None, "NATS_TOKEN", "nats_token")
+  subjects: str = _req("NATS_SUBJECTS", "nats_subjects")
 
 
 class ForexSettings(BaseSettings):
@@ -499,6 +487,15 @@ class WebSettings(BaseSettings):
   port: int = _opt(8000, "APP_PORT", "app_port")
 
 
+class BrokerSettings(BaseSettings):
+  """Broker HTTP API."""
+
+  model_config = _GROUP_CONFIG
+
+  api_url: str = _req("BROKER_API_URL", "broker_api_url")
+  api_key: SecretStr = _req("BROKER_API_KEY", "broker_api_key")
+
+
 class Settings(BaseSettings):
   """Application configuration loaded from environment variables and .env file.
 
@@ -529,6 +526,7 @@ class Settings(BaseSettings):
   telegram: TelegramSettings = Field(default_factory=TelegramSettings)
   database: DatabaseSettings = Field(default_factory=DatabaseSettings)
   web: WebSettings = Field(default_factory=WebSettings)
+  broker: BrokerSettings = Field(default_factory=BrokerSettings)
 
   @model_validator(mode="after")
   def _validate_market_requirements(self):

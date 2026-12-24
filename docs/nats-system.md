@@ -1,24 +1,24 @@
 # SYSTEM Subject
 
-`SYSTEM` messages are the connect handshake and the broker's config pushes. `<login>` below is the worker's `NATS_USER`; it is part of every subject only this worker uses. Which of **two paths** a push takes is decided by *when* the config exists, not by what it contains:
+The `SYSTEM` NATS subject carries the connect handshake and the broker's config pushes. Which of **two paths** a push takes is decided by *when* the config exists, not by what it contains:
 
 | Path | Delivery | Used for |
 | --- | --- | --- |
 | **Connect-time** | Sections of the `WORKER_CONNECTED_ACK`, on the handshake's private reply inbox | Everything the worker needs before it trades: `settings`, `strategy_magic_map`, `crypto_leverage_init`, `retry_signals` |
-| **Runtime** | A standalone action on this worker's own `WORKER.<login>.SYSTEM` subject | A setting changed *after* the worker is connected — `WORKER_SETTINGS_UPDATE` (the account's settings, by its owner from the bot or by an admin), `WORKER_STRATEGIES_UPDATE` (the strategies it is sent, by the broker's operator) and `CRYPTO_LEVERAGE_INIT` |
+| **Runtime** | A standalone action broadcast on the shared `SYSTEM` subject | A setting changed *after* the worker is connected — `WORKER_SETTINGS_UPDATE` (the account's settings, by its owner from the bot or by an admin) and `CRYPTO_LEVERAGE_INIT` |
 
-The split exists because a request reply inbox delivers exactly **one** message (see the handshake section below), so it cannot carry a push that arrives later; this worker's own subject has no such limit and the worker stays subscribed to it for its whole lifetime, so a message always lands.
+The split exists because a request reply inbox delivers exactly **one** message (see the handshake section below), so it cannot carry a push that arrives later; the shared subject has no such limit and the worker stays subscribed to it for its whole lifetime, so a broadcast always lands.
 
-Broadcasts are received by `BaseSignalProcessor._handle_system_message`, which validates the common envelope (`action` + `timestamp` + `account_id`), routes by worker identity, then dispatches to the `_handle_system_action` hook. The base handles `WORKER_SETTINGS_UPDATE` itself, and `WORKER_STRATEGIES_UPDATE` too, because what they carry is market-neutral; CRYPTO overrides the hook for `CRYPTO_LEVERAGE_INIT` and delegates anything else back to the base. An action no one understands is logged and ignored.
+Broadcasts are received by `BaseSignalProcessor._handle_system_message`, which validates the common envelope (`action` + `timestamp` + `account_id`), routes by worker identity, then dispatches to the `_handle_system_action` hook. The base handles `WORKER_SETTINGS_UPDATE` itself, because the settings it carries are market-neutral; CRYPTO overrides the hook for `CRYPTO_LEVERAGE_INIT` and delegates anything else back to the base. An action no one understands is logged and ignored, so a `SYSTEM` message meant for another market type is harmless (the worker's own `WORKER_CONNECTED`, fanned back out on the shared subject, lands here too and is ignored).
 
 ## WORKER_CONNECTED handshake (request/reply)
 
-Right after connecting to NATS, `BaseSignalProcessor._announce_worker_connected` sends `WORKER_CONNECTED` on `WORKER_CONNECTED.<login>` as a NATS **request** (`nc.request`, not a fire-and-forget publish) so the broker always replies on a private inbox rather than staying silent. The broker's reply is one of these actions:
+Right after connecting to NATS, `BaseSignalProcessor._announce_worker_connected` sends `WORKER_CONNECTED` on `SYSTEM` as a NATS **request** (`nc.request`, not a fire-and-forget publish) so the broker always replies on a private inbox rather than staying silent. The broker's reply is one of these actions:
 
 | Reply action | Meaning | Worker behaviour |
 | --- | --- | --- |
 | `WORKER_CONNECTED_ACK` | The normal reply — carries **all** of this worker's connect-time config in one payload (`settings`, `strategy_magic_map`, `crypto_leverage_init`, `retry_signals` — all optional) | Applies each section that is present (see [WORKER_CONNECTED_ACK payload](#worker_connected_ack-payload-broker--worker-reply)); handshake complete |
-| `WORKER_CONNECTED_ERROR` | Broker received it but couldn't process it (missing settings, invalid leverage config, …) | **Runs no signal** until an ACK arrives, and asks again every 30 seconds. The only exception is an exit of a position a CRYPTO worker tracks itself: with a refused key the signals may be meant for another account, and on an exchange a `FLAT` closes whatever is open on the symbol. Why it is refused: the key may still be tied to another account, or the broker's database may have been away for a moment. Its background jobs (position tracking, trade reports) wait for that ACK too, and an MT5 worker refuses an `ADMIN FLAT` until then, because it cannot tell its own positions without magic numbers. The reason is logged as an error once. A worker that had an ACK earlier in the same session keeps trading on that configuration while it asks |
+| `WORKER_CONNECTED_ERROR` | Broker received it but couldn't process it (missing settings, invalid leverage config, …) | Logged with `reason` for operator attention; not retried — a config problem on the broker side isn't fixed by resending the same request |
 
 > **One reply per request — why the ACK carries everything.** `nc.request` opens a temporary reply inbox, resolves on the **first** message delivered to it, and unsubscribes immediately. A broker that publishes several messages to that inbox has all but the first silently discarded *by the client library*, below the worker's message handler: nothing is logged on either side, and which message "wins" is decided purely by the broker's send order. Splitting connect-time config across several sends is therefore not a delivery race the worker can retry out of — it is guaranteed loss, so every section rides in the single ACK payload.
 
@@ -26,7 +26,7 @@ If the broker doesn't reply within the request timeout (5s), the worker retries 
 
 The handshake is **single-flight**. Every publisher reconnect re-announces on a thread of its own, so a reconnect storm used to start one forever-retrying handshake per reconnect. A reconnect that arrives while a handshake is in flight now only marks it to announce **once more** when it finishes, so a broker that restarted mid-handshake is still told. The reply is applied under the processor's `_pipeline_lock`, the same lock every NATS message, and every background handler that writes the positions table, runs under. The ACK can arrive on the reconnect thread while the listener is executing a signal, and its replay places orders, so without the lock the signal dedup and the entry guards were check-then-act races and a signal could be placed twice.
 
-Any other reply action is logged as unexpected and ignored — `WORKER_CONNECTED_ACK` and `WORKER_CONNECTED_ERROR` are the only two this worker has a contract for on the reply inbox. In particular a standalone `CRYPTO_LEVERAGE_INIT` is **not** accepted as a reply: on connect it belongs in the ACK's section, and at runtime it belongs on this worker's `SYSTEM` subject.
+Any other reply action is logged as unexpected and ignored — `WORKER_CONNECTED_ACK` and `WORKER_CONNECTED_ERROR` are the only two this worker has a contract for on the reply inbox. In particular a standalone `CRYPTO_LEVERAGE_INIT` is **not** accepted as a reply: on connect it belongs in the ACK's section, and at runtime it belongs on the shared `SYSTEM` subject.
 
 ### WORKER_CONNECTED Payload (worker → broker, request)
 
@@ -47,8 +47,7 @@ The single reply carrying this worker's whole connect-time config. Every section
 | Field | Market | Behaviour when present | Behaviour when omitted (or `null`) |
 | --- | --- | --- | --- |
 | `settings` | both | The runtime toggles this account was left with in a previous session (currently `signal_blocked`) — each one is re-applied through the very same code path the runtime ADMIN action uses | Every toggle keeps its current value; on a fresh start that is its default (`signal_blocked` → *allowed*) |
-| `strategies` | both | What the broker sends this worker: names, or `[]` for none. Logged only; the broker does the filtering | `null` means every strategy |
-| `strategy_magic_map` | both | `{strategy_name: magic_number}` for the strategies this worker handles; an explicit `{}` **clears** the worker's magics, except those of open positions | The worker's current map is left **untouched** — omitting the section means "nothing to push", so a reconnect ACK never wipes the magics the worker is already trading under |
+| `strategy_magic_map` | both | `{strategy_name: magic_number}` for the strategies this worker subscribes to. Entries for other strategies are ignored; an explicit `{}` **clears** the worker's magics | The worker's current map is left **untouched** — omitting the section means "nothing to push", so a reconnect ACK never wipes the magics the worker is already trading under |
 | `crypto_leverage_init` | CRYPTO | `{symbols, default_leverage}` — runs the [per-symbol leverage initialisation](crypto.md#per-symbol-leverage-initialisation-crypto) pass before trading | The connect-time pass is skipped, so a worker that wasn't asked never touches exchange leverage. A change made later arrives instead as a runtime [`CRYPTO_LEVERAGE_INIT`](#action-crypto_leverage_init-crypto-runtime) broadcast |
 | `retry_signals` | both | A batch of full `SignalSchema` payloads to replay (deduped + age-gated, see below) | Nothing to replay (`[]` is equivalent) |
 
@@ -109,7 +108,7 @@ The **account settings** the broker holds for this worker, replayed so it comes 
 
 **`max_open_orders` replaces the `MAX_OPEN_ORDERS` .env setting, which no longer exists.** The broker owns the cap: it resolves the account's own value against its own broker-wide default and sends one concrete number, so this worker never has to know a global default exists, and a stale value on a host can no longer disagree with what an owner set. It is stored into the live settings dict under `max_open_orders` — the exact key the old `.env` value populated — so `guard.max_open_orders_rejection` and every other consumer read it unchanged. `worker/settings.py` keeps the field with a default of `5`, deliberately **without** an env var, purely as the backfill for the window before the first handshake and for a broker too old to send the field.
 
-A change made while the worker is connected does not wait for a reconnect: it arrives on this worker's `SYSTEM` subject as a [`WORKER_SETTINGS_UPDATE`](#action-worker_settings_update-runtime) carrying the same block.
+A change made while the worker is connected does not wait for a reconnect: it arrives on the shared `SYSTEM` subject as a [`WORKER_SETTINGS_UPDATE`](#action-worker_settings_update-runtime) carrying the same block.
 
 Adding a setting means adding its field to `WorkerSettingsSchema` (`worker/schemas/system_schema.py`, shared by the ACK section and the runtime broadcast) plus one branch in `_apply_worker_settings` that delegates to the existing setter — that setter stays the single implementation of *what the setting does*, whichever path the value arrives on.
 
@@ -119,8 +118,8 @@ The **per-strategy MT5 magic-number map**. The broker owns this mapping centrall
 
 Handled generically by `BaseSignalProcessor._apply_strategy_magic_map` for every market (CRYPTO stores it too — its `PositionCDC` stamps `strategy_code` from it — but has no executor magic to refresh):
 
-1. Replace the map with the pushed one, **keeping the magic of any strategy that still has a position open here**, read from the position's row (`strategy_code`), also when the broker sends another number for it. If another strategy is given that number, it waits until the position is closed, and each of its signals is answered with that reason; the broker refuses such a map in the first place. Without its magic a position can be neither recognised nor closed, and the broker's record of what is open lags behind this worker's. The broker already scopes the map to the strategies this worker handles.
-2. Store it under `strategy_magic_map` in the live settings, changing the dict in place: `PositionCDC` and the other jobs hold on to it, and the map can change while they run.
+1. **Scope to this worker:** keep only entries whose key is one of the strategies this worker subscribes to (its `NATS_SUBJECTS` minus the control subjects, via `_subscribed_strategies()`). Any entry for a strategy the worker does not trade is ignored with a warning, so the worker never claims a magic it shouldn't own.
+2. Store the filtered map into the live settings under `strategy_magic_map` — the exact key the old `.env` value populated, so `PositionCDC` and every other consumer read it unchanged.
 3. Refresh the already-built executor via the `_set_executor_magic_map` hook. FOREX calls `ForexExecutor.set_strategy_magic_map`, so `_magic_for` (order stamping) and `owned_magics()` (account-wide queries + `MT5EventJob` terminal-close detection) reflect the new map immediately; CRYPTO no-ops.
 
 #### Section: `crypto_leverage_init`
@@ -153,7 +152,7 @@ The dedup reads the attempt's **outcome**, not merely whether a row exists, and 
 
 ## Action: `WORKER_SETTINGS_UPDATE` (runtime)
 
-The **runtime** counterpart of the ACK's [`settings`](#worker_connected_ack-payload-broker--worker-reply) section: the same block, nested in a `SYSTEM` envelope and sent to an **already-connected** worker when the account's owner changes a value from the Telegram bot (`/maxorders`) or an admin changes a broker-wide default (`/admin_max_orders`). It cannot ride in the ACK because the handshake is long over by then and the reply inbox it used is gone — this worker's `SYSTEM` subject, which the worker stays subscribed to for its whole lifetime, is the path that still reaches it.
+The **runtime** counterpart of the ACK's [`settings`](#worker_connected_ack-payload-broker--worker-reply) section: the same block, nested in a `SYSTEM` envelope and broadcast to an **already-connected** worker when the account's owner changes a value from the Telegram bot (`/maxorders`) or an admin changes a broker-wide default (`/admin_max_orders`). It cannot ride in the ACK because the handshake is long over by then and the reply inbox it used is gone — the shared `SYSTEM` subject, which the worker stays subscribed to for its whole lifetime, is the path that still reaches it.
 
 Handled by `BaseSignalProcessor._handle_system_action` — in the **base**, not a market hook, because these settings are market-neutral — which funnels it into the very same `_apply_worker_settings` the ACK section uses. One behaviour, one notification, whichever path a value arrives on — including the log line, whose prefix names the setting's *owner* (`[SYSTEM]` for the cap, `[ADMIN]` for the signal gate) rather than the delivery path, exactly as the ADMIN-owned toggles already do. To tell a connect-time restore from a runtime change, read the line above it: the restore is preceded by `WORKER_CONNECTED_ACK — handshake complete`, the runtime change by `Received action=WORKER_SETTINGS_UPDATE`.
 
@@ -172,32 +171,9 @@ The broker sends the whole block rather than only the field that changed, since 
 
 The broker still re-sends the block on every handshake, so this push is a convenience and not the contract: a worker that was offline for the change picks the new value up when it reconnects.
 
-## Action: `WORKER_STRATEGIES_UPDATE` (runtime)
-
-The broker's operator changed which strategies this worker is sent (`/admin_worker_strategies` in the Telegram bot). The worker has no setting for that and subscribes to nothing new: it listens on `WORKER.<login>.>` and the broker decides what goes there. What it needs is the magic number of a strategy it was just given, and that arrives before the strategy's first signal.
-
-```json
-{
-  "action": "WORKER_STRATEGIES_UPDATE",
-  "account_id": "FOREX-MT5-12345678",
-  "timestamp": "2026-12-24T00:00:00+00:00",
-  "strategies": ["MT5_GOLD_M5_V1"],
-  "strategy_magic_map": {"MT5_GOLD_M5_V1": 20260409}
-}
-```
-
-| Change | What the worker sees |
-| --- | --- |
-| A strategy added | Its signals arrive from the next one on |
-| A strategy removed | No more entries. While a position of it is open, its TP, SL and FLAT keep arriving |
-| None left (`[]`) | The worker stays connected and gets no entries |
-| All (`null`) | Every strategy, those added later included |
-
-The connection and open positions are untouched in every case, and the worker's own chat gets one line about the change. A worker that is offline is told in its next `WORKER_CONNECTED_ACK`.
-
 ## Action: `CRYPTO_LEVERAGE_INIT` (CRYPTO, runtime)
 
-The **runtime** counterpart of the ACK's `crypto_leverage_init` section: same payload, flattened into a `SYSTEM` envelope and sent to an **already-connected** worker when an admin edits a sub-account's leverage cap or onboards new symbols. It cannot ride in the ACK because the handshake is long over by then, and the reply inbox it used is gone — this worker's `SYSTEM` subject, which the worker stays subscribed to for its whole lifetime, is the path that still reaches it.
+The **runtime** counterpart of the ACK's `crypto_leverage_init` section: same payload, flattened into a `SYSTEM` envelope and broadcast to an **already-connected** worker when an admin edits a sub-account's leverage cap or onboards new symbols. It cannot ride in the ACK because the handshake is long over by then, and the reply inbox it used is gone — the shared `SYSTEM` subject, which the worker stays subscribed to for its whole lifetime, is the path that still reaches it.
 
 `CryptoSignalProcessor._handle_system_action` parses `SystemCryptoLeverageInitSchema` and funnels it into the same `_leverage_init_from` → `_run_leverage_init` path the ACK section uses, so both deliveries behave identically; only the log line differs (`via SYSTEM` vs `via ACK`), which is what tells an operator whether a pass was a connect-time init or a runtime change.
 

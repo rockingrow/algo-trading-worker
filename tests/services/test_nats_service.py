@@ -11,16 +11,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from worker.schemas.nats_schema import (
-  NatsSubjectEnum,
-  kind_of,
-  listening_subjects,
-  publishing_subject,
-)
+from worker.schemas.nats_schema import NatsSubjectEnum
 from worker.services.nats_service import (
   NATSPublisher,
   NATSSubscriber,
   _CallbackDedup,
+  _subject_str,
 )
 
 
@@ -63,7 +59,9 @@ def running_loop():
 
 
 def _publisher_with_fake_client(loop, nc) -> NATSPublisher:
-  publisher = NATSPublisher(url="nats://fake", user="tung", token="key")
+  publisher = NATSPublisher(
+    url="nats://fake", publish_subjects=[NatsSubjectEnum.SYSTEM]
+  )
   # Bypass the real connect(): wire the fake loop/nc directly onto the
   # underlying NatsClient, exactly as NatsClient._run() would after connecting.
   publisher._client._loop = loop
@@ -76,11 +74,11 @@ def test_request_returns_decoded_reply(running_loop):
   publisher = _publisher_with_fake_client(running_loop, nc)
 
   result = publisher.request(
-    NatsSubjectEnum.HANDSHAKE, '{"action":"WORKER_CONNECTED"}', timeout=1
+    NatsSubjectEnum.SYSTEM, '{"action":"WORKER_CONNECTED"}', timeout=1
   )
 
   assert result == '{"action":"WORKER_CONNECTED_ACK"}'
-  assert nc.calls == [("WORKER_CONNECTED.tung", b'{"action":"WORKER_CONNECTED"}', 1)]
+  assert nc.calls == [("SYSTEM", b'{"action":"WORKER_CONNECTED"}', 1)]
 
 
 def test_request_propagates_transport_errors(running_loop):
@@ -89,16 +87,18 @@ def test_request_propagates_transport_errors(running_loop):
 
   with pytest.raises(TimeoutError):
     publisher.request(
-      NatsSubjectEnum.HANDSHAKE, '{"action":"WORKER_CONNECTED"}', timeout=1
+      NatsSubjectEnum.SYSTEM, '{"action":"WORKER_CONNECTED"}', timeout=1
     )
 
 
 def test_request_without_connection_raises_connection_error():
-  publisher = NATSPublisher(url="nats://fake", user="tung", token="key")
+  publisher = NATSPublisher(
+    url="nats://fake", publish_subjects=[NatsSubjectEnum.SYSTEM]
+  )
   # Never connected: _client._loop / _client.nc are both still None.
   with pytest.raises(ConnectionError):
     publisher.request(
-      NatsSubjectEnum.HANDSHAKE, '{"action":"WORKER_CONNECTED"}', timeout=1
+      NatsSubjectEnum.SYSTEM, '{"action":"WORKER_CONNECTED"}', timeout=1
     )
 
 
@@ -127,26 +127,18 @@ def test_callback_dedup_expires_after_window(monkeypatch):
   assert dedup.is_duplicate("error:EOF") is False
 
 
-# ── Subjects on the wire ──────────────────────────────────────────────────── #
-# A wrong subject fails silently: the server accepts any name, and a message
-# published where nobody listens is simply gone. The names below are the broker's
-# side of the contract (broker/nats.py, broker/services/nats_user_directory.py).
+# ── Subject names handed to nats.py ───────────────────────────────────────── #
+# The subscribe path is where a NatsSubjectEnum member used to leak through:
+# nats-py formats the subject into its SUB line, so a member registered interest
+# in a subject literally named "NatsSubjectEnum.SYSTEM" and the worker never
+# heard SYSTEM or ADMIN again. Nothing errored, so only the subject string
+# actually handed to nc.subscribe() can catch it.
 
 
-def test_every_subject_carries_the_workers_own_login():
-  assert listening_subjects("tung") == ["ADMIN", "WORKER.tung.>"]
-  assert publishing_subject(NatsSubjectEnum.TRADE, "tung") == "TRADE.tung"
-  assert (
-    publishing_subject(NatsSubjectEnum.HANDSHAKE, "tung") == "WORKER_CONNECTED.tung"
-  )
-
-
-def test_a_received_subject_says_what_the_message_is():
-  assert kind_of("ADMIN") is NatsSubjectEnum.ADMIN
-  assert kind_of("WORKER.tung.ADMIN") is NatsSubjectEnum.PRIVATE_ADMIN
-  assert kind_of("WORKER.tung.SYSTEM") is NatsSubjectEnum.SYSTEM
-  assert kind_of("WORKER.tung.SIGNAL") is NatsSubjectEnum.SIGNAL
-  assert kind_of("WORKER.tung.LATER") is None
+def test_subject_str_unwraps_enum_members_and_passes_strategies_through():
+  assert _subject_str(NatsSubjectEnum.SYSTEM) == "SYSTEM"
+  assert type(_subject_str(NatsSubjectEnum.SYSTEM)) is str
+  assert _subject_str("MT5_GOLD_M5_V1") == "MT5_GOLD_M5_V1"
 
 
 class _FakeSub:
@@ -193,14 +185,27 @@ class _FakeNatsClient:
 
 def test_subscribe_registers_the_wire_subject_names(monkeypatch):
   monkeypatch.setattr("worker.services.nats_service.NatsClient", _FakeNatsClient)
-  subscriber = NATSSubscriber(url="nats://fake", user="tung", token="key")
+  subscriber = NATSSubscriber(
+    url="nats://fake",
+    subjects=[
+      NatsSubjectEnum.SYSTEM,
+      NatsSubjectEnum.ADMIN,
+      "MT5_GOLD_M5_V1",
+      "ADMIN.FOREX.MT5.434309400",
+    ],
+  )
   subscriber.connect()
   assert subscriber.wait_subscribed(timeout=5)
   subscriber.close()
 
   registered = _FakeNatsClient.last.nc.subscribed
   # Formatted the way nats-py does it, since that is what reaches the server.
-  assert [f"{subject}" for subject in registered] == ["ADMIN", "WORKER.tung.>"]
+  assert [f"{subject}" for subject in registered] == [
+    "SYSTEM",
+    "ADMIN",
+    "MT5_GOLD_M5_V1",
+    "ADMIN.FOREX.MT5.434309400",
+  ]
 
 
 # ── publish_confirmed ─────────────────────────────────────────────────────── #
@@ -210,66 +215,9 @@ def test_publish_confirmed_refuses_while_reconnecting():
   """While reconnecting, nats-py buffers a publish instead of failing it, so a
   caller retrying every poll would queue one copy per attempt. The call must
   fail fast instead, leaving the row for the caller's next poll."""
-  publisher = NATSPublisher(url="nats://x", user="tung", token="key")
+  publisher = NATSPublisher(url="nats://x", publish_subjects=[NatsSubjectEnum.TRADE])
   publisher._client._loop = object()
   publisher._client.nc = SimpleNamespace(is_connected=False)
 
   with pytest.raises(ConnectionError):
     publisher.publish_confirmed(NatsSubjectEnum.TRADE, "{}")
-
-
-def test_publish_confirmed_goes_out_under_the_workers_login(running_loop):
-  sent = []
-
-  class Nc:
-    is_connected = True
-
-    async def publish(self, subject, data):
-      sent.append((subject, data))
-
-    async def flush(self, timeout):
-      pass
-
-  publisher = NATSPublisher(url="nats://x", user="tung", token="key")
-  publisher._client._loop, publisher._client.nc = running_loop, Nc()
-  publisher.publish_confirmed(NatsSubjectEnum.TRADE, "{}")
-
-  assert sent == [("TRADE.tung", b"{}")]
-
-
-# ── login ─────────────────────────────────────────────────────────────────── #
-
-
-@pytest.mark.parametrize("url", ["nats://x", "tls://x:8443"])
-@pytest.mark.parametrize("connection_class", [NATSSubscriber, NATSPublisher])
-def test_the_login_reaches_the_client_as_options(monkeypatch, connection_class, url):
-  captured = {}
-
-  async def fake_connect(url, **options):
-    captured.update(options, url=url)
-
-  monkeypatch.setattr("worker.nats_client.nats.connect", fake_connect)
-  connection = connection_class(url, user="tung", token="key")
-
-  asyncio.run(connection._client._connect())
-
-  assert captured["user"] == "tung" and captured["password"] == "key"
-  assert captured["inbox_prefix"] == "_INBOX_tung"
-  # The proxy in front of a broker on the internet never speaks first.
-  assert captured.get("tls_handshake_first", False) is url.startswith("tls://")
-  # The URL is logged and sent to Telegram, so it never carries the login.
-  assert captured["url"] == url
-
-
-def test_a_refused_key_is_explained_once_until_it_works_again():
-  told = []
-  subscriber = NATSSubscriber("nats://x", "tung", "key", enqueue_fn=told.append)
-  refused = Exception("nats: 'Authorization Violation'")
-
-  for _ in range(3):
-    asyncio.run(subscriber._on_error(refused))
-  assert len(told) == 1 and "revoked" in told[0] and "tung" in told[0]
-
-  asyncio.run(subscriber._on_reconnect())
-  asyncio.run(subscriber._on_error(refused))
-  assert sum("revoked" in message for message in told) == 2

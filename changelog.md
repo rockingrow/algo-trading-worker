@@ -7,27 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-
-- **Breaking: the worker connects with a key of its own, and `NATS_SUBJECTS` is gone.** `NATS_USER` and `NATS_TOKEN` are now required: the worker name and key the broker's operator gets from the Telegram bot (`/admin_worker_add`). The shared token no longer works, and neither does a broker that runs without `NATS_USER=broker`, so update the worker when the broker switches. The strategies are chosen on the broker; a leftover `NATS_SUBJECTS` in `.env` is ignored. The key works for the first trading account that uses it. Do not put the login in `NATS_URL`: the worker logs that address and sends it to the management chat.
-
-### Removed
-
-- **`BROKER_API_URL` and `BROKER_API_KEY`.** The worker required them and never used them. The key opens the broker's whole admin API, including issuing worker keys, so it does not belong on a worker's machine: delete both lines from `.env`, and have the broker's operator change the key if a real one was in there.
-
-### Fixed
-
-- **An open MT5 position keeps the magic number it was opened under.** When the broker changes a strategy's number, or gives it to another strategy, the worker uses the new one only after that position is closed, also across a restart. Before, the position could no longer be found, and its TP, SL and FLAT did nothing.
-
-- **A worker the broker did not configure no longer opens positions, and it asks again.** After a `WORKER_CONNECTED_ERROR` (a refused key, missing settings, a database the broker could not read) the worker used to carry on without magic numbers or leverage until somebody restarted it. It now runs no signal (a CRYPTO worker still runs the exits of positions it tracks itself) and repeats the handshake every 30 seconds, also when applying the broker's answer failed half way. Position tracking and trade reports start once the broker accepts the worker: an MT5 worker without magic numbers would book its live positions as closed, and the broker drops the reports of a key it refused. An `ADMIN FLAT` that reaches an MT5 worker in that state is refused with an error instead of marking open positions as closed.
-
 ### Added
-
-- **The broker can change this worker's strategies and magic numbers while it runs.** It sends the new list with the magic numbers it needs, and the change applies from the next signal without a reconnect. Entries of a strategy that was taken away stop; while a position of it is open, its TP, SL and FLAT still arrive and its magic number is kept.
-
-- **`tls://` in `NATS_URL`** connects to a broker published on the internet behind a TLS proxy, such as Tailscale Funnel.
-
-- **A refused or revoked key is reported in plain words**, once, in the management chat: ask the broker's operator for a new one, and check open positions yourself, because nothing arrives until then.
 
 - **A risk ceiling for FOREX entries (`FOREX_MAX_RISK_RATIO`, off by default).** The broker's minimum lot is a floor sizing cannot go under, so a small account or a wide stop could turn a 4% risk into 40% with nothing but a normal-looking lot in the log. With the setting at `1.5`, an entry whose lot would risk more than 1.5 times what was asked for is rejected before it is sent: recorded as `REJECTED`, reported to the broker on `TRADE` and notified like any other rejected entry. While the ceiling is on, an entry whose risk cannot be worked out (equity unavailable, no symbol specification, no tick value) is rejected too, where it used to open the minimum lot. The order applies the ceiling again to the lot it is about to send, so a quote or equity that changed after the first check cannot slip through; a refusal there is notified as a failed entry. It covers lots sized from risk and lots converted from the payload `quantity`. Exits are never gated, and an entry sized from risk without a stop is not covered. Existing workers are unchanged until the variable is set in `.env`. See [Design decisions](docs/design-decisions.md).
 

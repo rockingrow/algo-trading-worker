@@ -113,7 +113,7 @@ worker/
 │   ├── job_schema.py             # LogAuthorEnum (broker / terminal / exchange)
 │   ├── trade_result.py           # TradeResult value object (ok()/fail() factories)
 │   ├── metatrader_schema.py      # Back-compat re-export of TradeResult
-│   ├── nats_schema.py            # NatsSubjectEnum (message kinds) and the subjects that carry them
+│   ├── nats_schema.py            # NatsSubjectEnum (SIGNAL, ADMIN, SYSTEM, TRADE)
 │   ├── notification_schema.py    # NotificationPlatformEnum / NotificationChannelEnum / NotificationModeEnum
 │   ├── position_schema.py        # PositionStatusEnum + PositionEvent / PositionEventType
 │   ├── signal_schema.py          # Signal validation schemas

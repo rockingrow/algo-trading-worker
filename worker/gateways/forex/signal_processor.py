@@ -432,7 +432,7 @@ class ForexSignalProcessor(BaseSignalProcessor):
     return {
       "account_info_fn": self.gateway.get_account,
       "account_name": self.settings.get("mt5_name"),
-      "strategy_magic_map": self.settings.setdefault("strategy_magic_map", {}),
+      "strategy_magic_map": self.settings.get("strategy_magic_map") or {},
     }
 
   def _ensure_connected(self) -> bool:
@@ -576,7 +576,7 @@ class ForexSignalProcessor(BaseSignalProcessor):
       gateway_return_code=0,
       comment=comment,
       message=None,  # no originating signal JSON
-      strategy_code=getattr(pos, "magic", None),
+      strategy_code=None,
       market_type=self._market_type,
     )
     log.warning(

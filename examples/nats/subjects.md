@@ -17,18 +17,16 @@ configured on the worker (e.g. `123456` — `MT5_LOGIN` for FOREX,
 `<market>-<gateway>-<account_id>` (e.g. `CRYPTO-BINANCE-7654321`; used on
 `SYSTEM`, matching the NATS connection name).
 
-`<login>` is the worker's `NATS_USER`. It is part of every subject except the
-`ADMIN` broadcast, and the NATS server lets a worker use no other worker's.
-
 ---
 
 # Broker → Worker
 
-## `WORKER.<login>.SIGNAL` — trade signals
+## `{strategy}` — trade signals
 
-The signals of every strategy the broker allows this worker. The worker neither
-subscribes to strategies nor lists them: the broker's operator chooses, and may
-change the choice while the worker runs. Each payload is a `SignalSchema` and is handled by
+Each signal is published on the subject **equal to its `strategy` field** (e.g.
+`MT5_GOLD_M5_V1`) — there is one subject per strategy, and the worker subscribes
+only to the strategies listed in `NATS_SUBJECTS`, so it never sees another
+strategy's traffic. Each payload is a `SignalSchema` and is handled by
 `BaseSignalProcessor._process_message` → `_process_signal`.
 
 - **Entry / target / stop payloads** carry the full signal: `strategy`,
@@ -83,7 +81,7 @@ untouched and never used for dedup — dedup is strictly by `signal_id`.
 | `SL` | Stop-loss hit | [`close.sl.json`](close.sl.json) |
 | `FLAT` | Close-all directive for the strategy (lightweight payload) | [`close.flat.json`](close.flat.json) |
 
-## `ADMIN` / `WORKER.<login>.ADMIN` — admin directives
+## `ADMIN` / `ADMIN.<market>.<gateway>.<account_id>` — admin directives
 
 Out-of-band administrative commands, handled by
 `BaseSignalProcessor._handle_admin_message`. `action` is one of
@@ -92,7 +90,9 @@ Out-of-band administrative commands, handled by
 `FLAT` reaches the worker on **one of two subjects**, and every worker
 subscribes to both:
 
-- **Private** — `WORKER.<login>.ADMIN`. Only that one worker is subscribed, so the message
+- **Private** — `ADMIN.<market>.<gateway>.<account_id>` (e.g.
+  `ADMIN.FOREX.MT5.123456`), built from the worker's own `MARKET_TYPE`, gateway
+  setting, and account id. Only that one worker is subscribed, so the message
   reaches no other worker. Here `market`, `gateway`, and `account_id` are
   **required** (an account id is only unique within a market/gateway pair), and
   the worker re-validates all three against its own identity before acting
@@ -105,7 +105,7 @@ subscribes to both:
 
 | Action | Scope | Subject | Example |
 | ------ | ----- | ------- | ------- |
-| `FLAT` | one account | `WORKER.<login>.ADMIN` (private) | [`admin.flat.json`](admin.flat.json) |
+| `FLAT` | one account | `ADMIN.FOREX.MT5.123456` (private) | [`admin.flat.json`](admin.flat.json) |
 | `FLAT` | market / gateway / strategy / symbol | `ADMIN` (broadcast) | [`admin.flat.broadcast.json`](admin.flat.broadcast.json) |
 | `FLAT` | everything | `ADMIN` (broadcast) | [`admin.flat.all.json`](admin.flat.all.json) |
 
@@ -121,8 +121,8 @@ resets it to allowed. Handled by `BaseSignalProcessor._handle_signal_control`
 
 | Action | Scope | Subject | Example |
 | ------ | ----- | ------- | ------- |
-| `BLOCK_SIGNAL` | one account | `WORKER.<login>.ADMIN` (private) | [`admin.block_signal.json`](admin.block_signal.json) |
-| `ALLOW_SIGNAL` | one account | `WORKER.<login>.ADMIN` (private) | [`admin.allow_signal.json`](admin.allow_signal.json) |
+| `BLOCK_SIGNAL` | one account | `ADMIN.FOREX.MT5.123456` (private) | [`admin.block_signal.json`](admin.block_signal.json) |
+| `ALLOW_SIGNAL` | one account | `ADMIN.FOREX.MT5.123456` (private) | [`admin.allow_signal.json`](admin.allow_signal.json) |
 
 ## `SYSTEM` — configuration & handshake replies (broker side)
 
@@ -138,36 +138,34 @@ Config reaches the worker on **two** paths, and which one applies is decided by
 - **Connect-time** — the broker's reply to the worker's `WORKER_CONNECTED`
   request, delivered on the request's private **reply inbox**, so it reaches only
   the worker that asked.
-- **Runtime** — a message on `WORKER.<login>.SYSTEM`, for a setting an
+- **Runtime** — a broadcast on the shared `SYSTEM` subject, for a setting an
   admin changes *after* the worker is already connected. The worker stays
-  subscribed for its whole lifetime, so a message always lands.
+  subscribed for its whole lifetime, so a broadcast always lands.
 
 > **One reply per request.** A NATS request inbox resolves on the **first**
 > message delivered and then unsubscribes, so a broker that publishes several
 > messages to it has all but the first dropped by the client library — never
 > received, never logged, on either side. Everything the broker pushes *on
 > connect* therefore rides inside the single `WORKER_CONNECTED_ACK` payload. The
-> runtime subject has no such limit, which is exactly why runtime changes
+> shared `SYSTEM` subject has no such limit, which is exactly why runtime changes
 > go there instead.
 
 | Action | Sent | Meaning | Example |
 | ------ | ---- | ------- | ------- |
 | `WORKER_CONNECTED_ACK` | reply inbox | Handshake accepted, carrying all of this worker's connect-time config (see the sections below). Every section is optional — an ACK with none of them means "nothing to push" | [`system.worker_connected_ack.json`](system.worker_connected_ack.json) |
 | `WORKER_CONNECTED_ERROR` | reply inbox | Handshake received but the broker could not build the initial config (carries `reason`) | [`system.worker_connected_error.json`](system.worker_connected_error.json) |
-| `CRYPTO_LEVERAGE_INIT` | `WORKER.<login>.SYSTEM` | Re-run the leverage-init pass on a **connected** crypto worker after an admin changes the account's leverage settings. Same `{symbols, default_leverage}` payload as the ACK section, flattened into the envelope | [`system.crypto_leverage_init.json`](system.crypto_leverage_init.json) |
-| `WORKER_SETTINGS_UPDATE` | `WORKER.<login>.SYSTEM` | Apply the account's settings on a **connected** worker after its owner changed one from the Telegram bot, or an admin changed a broker-wide default. Carries the same `settings` block as the ACK section, nested the same way, and the worker applies it through the same code path — so a value cannot mean one thing live and another on the next reconnect | [`system.worker_settings_update.json`](system.worker_settings_update.json) |
-| `WORKER_STRATEGIES_UPDATE` | `WORKER.<login>.SYSTEM` | The operator changed which strategies this **connected** worker is sent. Carries the list (`null` = all, `[]` = none) and the magic numbers, those of strategies it still holds a position on included | [`system.worker_strategies_update.json`](system.worker_strategies_update.json) |
+| `CRYPTO_LEVERAGE_INIT` | `SYSTEM` broadcast | Re-run the leverage-init pass on a **connected** crypto worker after an admin changes the account's leverage settings. Same `{symbols, default_leverage}` payload as the ACK section, flattened into the envelope | [`system.crypto_leverage_init.json`](system.crypto_leverage_init.json) |
+| `WORKER_SETTINGS_UPDATE` | `SYSTEM` broadcast | Apply the account's settings on a **connected** worker after its owner changed one from the Telegram bot, or an admin changed a broker-wide default. Carries the same `settings` block as the ACK section, nested the same way, and the worker applies it through the same code path — so a value cannot mean one thing live and another on the next reconnect | [`system.worker_settings_update.json`](system.worker_settings_update.json) |
 
 ### `WORKER_CONNECTED_ACK` sections
 
 | Field | Market | Meaning |
 | ----- | ------ | ------- |
-| `strategies` | both | What the broker sends this worker: names, `null` for all, `[]` for none. For the log only |
-| `strategy_magic_map` | both | The per-strategy MT5 magic-number map (`{strategy: magic}`), for the strategies this worker handles. Replaces the static `STRATEGY_MAGIC_MAP` .env value. **Omitted or `null` leaves the worker's current map untouched; an explicit `{}` clears it, except for strategies with a position still open here.** CRYPTO stores it too (its `PositionCDC` stamps `strategy_code` from it) but has no executor magic to refresh |
+| `strategy_magic_map` | both | The per-strategy MT5 magic-number map (`{strategy: magic}`), scoped to the strategies this worker subscribes to. Replaces the static `STRATEGY_MAGIC_MAP` .env value; the worker keeps only entries for its own `NATS_SUBJECTS` strategies and stores them in settings. **Omitted or `null` leaves the worker's current map untouched; an explicit `{}` clears it.** CRYPTO stores it too (its `PositionCDC` stamps `strategy_code` from it) but has no executor magic to refresh |
 | `crypto_leverage_init` | CRYPTO | Re-initialise per-symbol leverage on the exchange before trading: `{symbols, default_leverage}`, each field an optional override of `CRYPTO_LEVERAGE_INIT_SYMBOLS` / `MAX_LEVERAGE_CAP`. `default_leverage` is a **cap** — each symbol is set to `min(exchange_max, default_leverage)`. Omitting the section skips the connect-time pass (there is no startup pass); a change made later is broadcast as a standalone `CRYPTO_LEVERAGE_INIT` instead |
 | `settings` | both | The account's settings as the broker holds them: `signal_blocked` (the ADMIN `BLOCK_SIGNAL`/`ALLOW_SIGNAL` gate) and `max_open_orders` (the exposure cap). The worker holds both in memory only, so the broker re-pushes them on every connect — without that, a restart would resume trading under a block nobody lifted, or under the worker's own cap rather than the account's. Every field is optional and `null` means **"not pushed — leave this setting as it is"**, which is why `signal_blocked` is a nullable bool: `false` is the broker explicitly saying "unblocked", a different statement from saying nothing. Fields are salvaged one by one, so a malformed value costs only its own setting. A change made while the worker is connected arrives as a standalone `WORKER_SETTINGS_UPDATE` instead |
 | `settings.max_open_orders` | both | How many positions the account may hold open at once (`0` = no cap). **This replaces the `MAX_OPEN_ORDERS` .env setting, which no longer exists.** The broker owns the value — the account's own, else its broker-wide default — and resolves the two before sending, so what arrives is always a concrete number. It lands in the worker's flat settings dict, which is where `guard.max_open_orders_rejection` already read it, so the entry guard needs no knowledge of where it came from. Omitted (an older broker) leaves the worker on its built-in backfill of `5` |
-| `retry_signals` | both | Replay of recent SIGNALs for the worker's strategies so a reconnecting worker catches up; each is deduped by `signal_id` and age-gated against `MAX_RETRY_TIMEOUT`. Omitted, `null` or `[]` all mean "nothing to replay" |
+| `retry_signals` | both | Replay of recent SIGNALs for the worker's subscribed strategies so a reconnecting worker catches up; each is deduped by `signal_id` and age-gated against `MAX_RETRY_TIMEOUT`. Omitted, `null` or `[]` all mean "nothing to replay" |
 
 The example file shows every section at once as a schema reference; a real ACK
 only carries the ones that apply to that worker.
@@ -191,7 +189,7 @@ it addresses nobody.
 
 # Worker → Broker
 
-## `TRADE.<login>` — position events
+## `TRADE` — position events
 
 Payload is a `PositionEvent`, published by `PositionCDC` (`worker/jobs/cdc_job.py`)
 whenever a row in the worker's local `positions` table is inserted
@@ -224,7 +222,7 @@ gateway — it never opened, and the reason rides in `comment`.
 | `UPDATED` | `FORCED_CLOSED` | Force-closed because a protective SL could not be placed | [`trade.updated.forced_closed.json`](trade.updated.forced_closed.json) |
 | `UPDATED` | `FLATTED` | Closed by an `ADMIN` `FLAT` directive | [`trade.updated.flatted.json`](trade.updated.flatted.json) |
 
-## `WORKER_CONNECTED.<login>` — connect announcement
+## `SYSTEM` — connect announcement (worker side)
 
 The worker's outgoing half of the `SYSTEM` conversation. Right after it connects
 to NATS the worker publishes a single `WORKER_CONNECTED` (via NATS `request`)
@@ -234,4 +232,4 @@ Broker → Worker section above.
 
 | Action | Meaning | Example |
 | ------ | ------- | ------- |
-| `WORKER_CONNECTED` | Worker announces its `account_id` (worker id), `market`, and `gateway`. It names no strategies: the broker knows them | [`system.worker_connected.json`](system.worker_connected.json) |
+| `WORKER_CONNECTED` | Worker announces its `account_id` (worker id), `market`, `gateway`, and the `strategies` it subscribes to; scopes the ACK's `strategy_magic_map` and `retry_signals` replay | [`system.worker_connected.json`](system.worker_connected.json) |

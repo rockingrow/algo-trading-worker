@@ -58,7 +58,7 @@ class AdminCommandsMixin:
     * the **public** ``ADMIN`` subject — fanned out to every worker with optional
       ``market``/``gateway`` filters and **no** ``account_id`` (not
       account-scoped); or
-    * this worker's **private** ``WORKER.<login>.ADMIN`` subject
+    * this worker's **private** ``ADMIN.<market>.<gateway>.<account_id>`` subject
       — the full composite identity is required and must match this worker.
 
     Supported actions:
@@ -125,15 +125,6 @@ class AdminCommandsMixin:
         self._account_id,
       )
       return
-    if not self._configured and self._live_positions_carry_strategy:
-      # Live positions are told apart by magic number, and there is none yet: every
-      # row would look "never live" and be marked FLATTED, open or not.
-      log.error(
-        "[ADMIN FLAT] Not carried out, nothing closed: the broker has not accepted "
-        "this worker yet, so it cannot tell which positions are its own. Send it "
-        "again once it has, or close them by hand.",
-      )
-      return
     # Close live broker positions first (source of truth), then reconcile the DB.
     try:
       closed, attempted = self._close_live_positions_for_flat(admin_flat_schema)
@@ -160,7 +151,7 @@ class AdminCommandsMixin:
     this worker executes incoming SIGNALs.
 
     Signal control is account-scoped, so it is only accepted on the worker's
-    **private** subject (``WORKER.<login>.ADMIN``); the same
+    **private** subject (``ADMIN.<market>.<gateway>.<account_id>``); the same
     action arriving on the public ``ADMIN`` subject is ignored. The composite
     identity is required and re-validated against this worker before the toggle
     is applied."""

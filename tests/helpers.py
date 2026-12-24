@@ -10,14 +10,15 @@ from types import SimpleNamespace
 from typing import List, Optional
 
 os.environ.setdefault("NATS_URL", "nats://localhost:4222")
-os.environ.setdefault("NATS_USER", "tung")
-os.environ.setdefault("NATS_TOKEN", "worker-key")
+os.environ.setdefault("NATS_SUBJECTS", "signal.test")
 os.environ.setdefault("MT5_SERVER", "TestServer")
 os.environ.setdefault("MT5_LOGIN", "1000")
 os.environ.setdefault("MT5_PASSWORD", "pw")
 os.environ.setdefault("TELEGRAM_ENABLED", "false")
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "test-token")
 os.environ.setdefault("TELEGRAM_WORKER_LOG_CHAT_IDS", "123")
+os.environ.setdefault("BROKER_API_URL", "http://localhost")
+os.environ.setdefault("BROKER_API_KEY", "key")
 
 from worker.gateways.crypto.base import (
   SIDE_LONG as CRYPTO_SIDE_LONG,
