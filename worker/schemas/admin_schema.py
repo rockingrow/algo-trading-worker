@@ -37,7 +37,7 @@ class AdminFlatSchema(AdminMessageSchema):
 
 class PrivateAdminSchema(AdminMessageSchema):
   """Base for any directive delivered on a worker's **private** ADMIN subject,
-  whose name is ``ADMIN.<market>.<gateway>.<account_id>``.
+  whose name is ``WORKER.<login>.ADMIN``.
 
   The private subject addresses exactly one worker, so the payload must carry
   the full composite identity: ``market``/``gateway``/``account_id`` are all

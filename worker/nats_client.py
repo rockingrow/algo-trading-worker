@@ -19,7 +19,8 @@ class NatsClient:
   def __init__(
     self,
     url: str,
-    token: Optional[str] = None,
+    user: str,
+    token: str,
     name: Optional[str] = None,
     error_cb: Optional[Callable[..., Awaitable[None]]] = None,
     disconnected_cb: Optional[Callable[[], Awaitable[None]]] = None,
@@ -27,6 +28,7 @@ class NatsClient:
   ):
     self.url = url
     self._token = token
+    self._user = user
     self._name = name
     self._error_cb = error_cb
     self._disconnected_cb = disconnected_cb
@@ -40,6 +42,9 @@ class NatsClient:
     opts: dict = {
       "max_reconnect_attempts": -1,
       "reconnect_time_wait": 5,
+      # nats-py allows 2 seconds, too few for a relay on the other side of the
+      # world to accept the connection and then finish the TLS handshake.
+      "connect_timeout": 10,
     }
     if self._error_cb:
       opts["error_cb"] = self._error_cb
@@ -47,8 +52,18 @@ class NatsClient:
       opts["disconnected_cb"] = self._disconnected_cb
     if self._reconnected_cb:
       opts["reconnected_cb"] = self._reconnected_cb
-    if self._token:
-      opts["token"] = self._token
+    # Never as "nats://user:password@host": the URL is logged and sent to the
+    # management chat on every connect.
+    opts["user"] = self._user
+    opts["password"] = self._token
+    # The broker lets a worker listen on its own inbox only: under the default
+    # "_INBOX" JetStream delivers the broker's signals and trade reports.
+    opts["inbox_prefix"] = f"_INBOX_{self._user}"
+    # A broker reached over the internet has TLS in front of NATS, not in it: the
+    # proxy expects encryption from the first byte, while nats-py by default
+    # waits for a plain-text greeting before it starts any.
+    if self.url.startswith("tls://"):
+      opts["tls_handshake_first"] = True
     # Connection name is surfaced to the NATS server (CONNECT protocol /
     # /connz monitoring), so the Broker can see which account is connecting.
     if self._name:

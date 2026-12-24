@@ -39,8 +39,14 @@ make start   # run the worker
 place. It offers a default for every variable, prompts only for the credentials of the chosen
 `MARKET_TYPE`, and writes a timestamped `.env.bak-*` backup before each update.
 
-`make start` initialises `worker_data.sqlite`, starts the market worker and subscribes to the
-configured NATS subjects. Logs are printed to the console.
+`NATS_URL`, `NATS_USER` and `NATS_TOKEN` come from whoever runs the broker: their Telegram bot
+prints the three lines when it adds your worker (`/admin_worker_add`). The key works for one
+trading account, the first one that uses it. Which strategies you receive is decided on the
+broker and can change while the worker runs. If the key is revoked, the worker says so in its
+management chat; it then receives nothing more, and open positions stay open.
+
+`make start` initialises `worker_data.sqlite`, starts the market worker and connects to the
+broker. Logs are printed to the console.
 
 > [!WARNING]
 > This worker places **real orders**. Use the Binance testnet (`CRYPTO_TESTNET=true`) or a demo

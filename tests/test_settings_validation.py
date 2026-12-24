@@ -12,6 +12,7 @@ from worker.settings import (
   CryptoExchangeEnum,
   ForexPlatformEnum,
   MarketTypeEnum,
+  NatsSettings,
   Settings,
 )
 
@@ -21,8 +22,8 @@ from worker.settings import (
 _LEGACY_FLAT_KEYS = {
   "notification_mode",
   "nats_url",
+  "nats_user",
   "nats_token",
-  "nats_subjects",
   "market_type",
   "account_id",
   "forex_platform",
@@ -75,8 +76,6 @@ _LEGACY_FLAT_KEYS = {
   "log_level",
   "app_host",
   "app_port",
-  "broker_api_url",
-  "broker_api_key",
 }
 
 
@@ -287,3 +286,24 @@ def test_max_risk_ratio_rejects_a_value_that_would_refuse_every_entry(monkeypatc
   monkeypatch.setenv("FOREX_MAX_RISK_RATIO", raw)
   with pytest.raises(ValidationError, match="FOREX_MAX_RISK_RATIO"):
     Settings(_env_file=None)
+
+
+@pytest.mark.parametrize(
+  ("name", "value"),
+  [
+    ("NATS_USER", ""),
+    ("NATS_USER", "Tung"),
+    ("NATS_USER", "tung.1"),
+    ("NATS_USER", ">"),
+    ("NATS_TOKEN", ""),
+  ],
+)
+def test_a_login_that_cannot_work_stops_the_worker_at_startup(monkeypatch, name, value):
+  monkeypatch.setenv(name, value)
+  with pytest.raises(ValidationError, match="operator gave you"):
+    NatsSettings(_env_file=None)
+
+
+def test_a_leftover_subject_list_is_ignored(monkeypatch):
+  monkeypatch.setenv("NATS_SUBJECTS", "MT5_GOLD,MT5_FX")
+  assert "nats_subjects" not in Settings(_env_file=None).flat_dump()

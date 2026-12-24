@@ -7,7 +7,7 @@ Both the FOREX (MT5) and CRYPTO (CEX) gateways run the *same* algorithm:
 
     connect → subscribe to NATS → for each message:
         ADMIN  → validate + reconcile a FLAT (public fanout ``ADMIN``, or the
-                 worker's private ``ADMIN.<market>.<gateway>.<account_id>``)
+                 worker's own ``WORKER.<login>.ADMIN``)
         SIGNAL → handle, persist the position, notify
 
 Only a handful of steps actually differ per broker (how to connect, how to read
@@ -71,7 +71,6 @@ from worker.schemas.signal_schema import SignalActionEnum, SignalSchema
 from worker.schemas.trade_result import TradeResult, is_outcome_unknown
 from worker.services.nats_service import NATSPublisher, NATSSubscriber
 from worker.settings import (
-  NATS_REQUIRED_LISTENING_SUBJECTS,
   MarketTypeEnum,
 )
 
@@ -86,43 +85,6 @@ _FOOTER_TTL = 30  # seconds
 # Entry actions that open a fresh position — the only ones the MAX_OPEN_ORDERS
 # cap applies to (exits must always be allowed so positions can be closed).
 _ENTRY_ACTIONS = (SignalActionEnum.LONG, SignalActionEnum.SHORT)
-
-
-def parse_nats_subjects(raw: str) -> list[str | NatsSubjectEnum]:
-  """Parse a comma-separated subject string, always including the required ones."""
-  parsed: set[str | NatsSubjectEnum] = set()
-  for s in raw.split(","):
-    s = s.strip()
-    if not s:
-      continue
-    try:
-      parsed.add(NatsSubjectEnum(s))
-    except ValueError:
-      parsed.add(s)
-  return list(NATS_REQUIRED_LISTENING_SUBJECTS | parsed)
-
-
-def parse_strategy_subjects(raw: str) -> list[str]:
-  """Return only the strategy-name subjects from ``NATS_SUBJECTS``.
-
-  Every entry in ``NATS_SUBJECTS`` that is not one of the control subjects
-  (see :class:`NatsSubjectEnum`) is a strategy name (e.g. ``MT5_GOLD``). The
-  WORKER_CONNECTED handshake ships this list to the broker so it knows which
-  strategies to scope the ACK's ``strategy_magic_map`` and ``retry_signals``
-  replay to for this worker."""
-  strategies: list[str] = []
-  seen: set[str] = set()
-  for s in raw.split(","):
-    s = s.strip()
-    if not s or s in seen:
-      continue
-    try:
-      NatsSubjectEnum(s)
-      continue  # control subject, not a strategy
-    except ValueError:
-      strategies.append(s)
-      seen.add(s)
-  return strategies
 
 
 class BaseSignalProcessor(
@@ -160,6 +122,17 @@ class BaseSignalProcessor(
   _announce_state = threading.Lock()
   _announce_running: bool = False
   _announce_pending: bool = False
+  #: Whether the broker has configured this worker since it started, why the last
+  #: handshake did not, and the timer that asks again.
+  _configured: bool = False
+  _handshake_error: Optional[str] = None
+  _handshake_retry: Optional[threading.Timer] = None
+  #: The stop event of jobs that wait for the first ACK, see start_market_jobs.
+  _jobs_due: Optional[Any] = None
+  #: The broker's magic map while an open position keeps part of it back.
+  _magic_map_due: Optional[dict[str, int]] = None
+  #: The strategies the operator was last told about.
+  _strategies_shown: Optional[str] = None
   #: Whether ``executor.get_*open_positions(strategy=…)`` really filters by
   #: strategy. FOREX does (one magic per strategy); a CEX does not, and its
   #: processor sets this False so ADMIN FLAT scopes through the DB instead.
@@ -203,25 +176,14 @@ class BaseSignalProcessor(
       log.error("[%s Process] Could not connect to broker. Exiting.", self.name)
       return False
 
-    _tok = self.settings.get("nats_token")
-    nats_token = _tok.get_secret_value() if _tok is not None else None
-
-    # Listen on the shared subjects plus this worker's own private ADMIN subject
-    # (ADMIN.<market>.<gateway>.<account_id>) so the broker can address a FLAT to
-    # exactly this account without fanning it out to every worker.
-    subjects = parse_nats_subjects(self.settings.get("nats_subjects", ""))
-    private_admin = self._private_admin_subject
-    if private_admin is not None and private_admin not in subjects:
-      subjects.append(private_admin)
+    login = {
+      "user": self.settings["nats_user"],
+      "token": self.settings["nats_token"].get_secret_value(),
+    }
 
     self.subscriber = NATSSubscriber(
       url=self.settings["nats_url"],
-      subjects=subjects,
-      publish_subjects=[
-        NatsSubjectEnum.TRADE,
-        NatsSubjectEnum.SYSTEM,
-      ],  # purpose just only show on Notification
-      token=nats_token,
+      **login,
       account_id=self.settings.get("account_id"),
       account_footer_fn=self._account_footer,
       enqueue_fn=self.ctx.nats_enqueue,
@@ -230,8 +192,7 @@ class BaseSignalProcessor(
 
     self.publisher = NATSPublisher(
       url=self.settings["nats_url"],
-      publish_subjects=[NatsSubjectEnum.TRADE, NatsSubjectEnum.SYSTEM],
-      token=nats_token,
+      **login,
       account_id=self.settings.get("account_id"),
       # Re-announce on every reconnect so the broker re-pushes init config.
       on_reconnect=self._announce_worker_connected,
@@ -250,6 +211,7 @@ class BaseSignalProcessor(
     return True
 
   def shutdown(self) -> None:
+    self._cancel_handshake_retry()
     if self.subscriber is not None:
       self.subscriber.close()
     if self.publisher is not None:
@@ -265,6 +227,44 @@ class BaseSignalProcessor(
     self.ctx.direct_notifier.send_message(self.presenter.shutdown(self._footer))
 
   def start_market_jobs(self, stop_event) -> None:
+    """Start the background jobs, or have the first ACK start them.
+
+    A worker the broker has not accepted must not run them. It has no magic
+    numbers, so on MT5 none of the live positions looks like its own and the
+    reconciler would book every one of them as closed; and the broker drops the
+    trade reports of a key it refused, while the CDC job marks them as sent.
+    """
+    with self._pipeline_lock:
+      if not self._configured:
+        self._jobs_due = stop_event
+        log.warning(
+          "[%s Process] Position tracking starts once the broker accepts this worker.",
+          self.name,
+        )
+        return
+    self._start_jobs(stop_event)
+
+  def _start_due_jobs(self) -> None:
+    """Start the jobs that were waiting for the ACK just applied.
+
+    A worker without them would trade untracked. Like a failure at startup, one
+    here ends the worker loop, and the watchdog starts a new worker.
+    """
+    if not self._configured or self._jobs_due is None:
+      return
+    stop_event, self._jobs_due = self._jobs_due, None
+    try:
+      self._start_jobs(stop_event)
+    except Exception:
+      log.exception(
+        "[%s Process] Position tracking could not be started — stopping, the "
+        "watchdog restarts the worker.",
+        self.name,
+      )
+      if self.subscriber is not None:
+        self.subscriber.close()
+
+  def _start_jobs(self, stop_event) -> None:
     from worker.jobs.cdc_job import PositionCDC
 
     # Change-data-capture → NATS TRADE is shared by every market.
@@ -300,7 +300,7 @@ class BaseSignalProcessor(
       self._handle_admin_message(raw, private=False)
       return
 
-    if subject == self._private_admin_subject:
+    if subject == NatsSubjectEnum.PRIVATE_ADMIN:
       self._handle_admin_message(raw, private=True)
       return
 
@@ -338,6 +338,7 @@ class BaseSignalProcessor(
     entry guards (:meth:`_entry_rejection`), run it through the handler, then
     persist and notify the outcome. Split out of :meth:`_process_message` so each
     NATS subject (ADMIN / SYSTEM / signal) has its own handler."""
+    self._reapply_magic_map()
     if self._signal_skipped(signal):
       return
 
@@ -424,6 +425,18 @@ class BaseSignalProcessor(
   def _signal_skipped(self, signal: SignalSchema) -> bool:
     """Apply the gates that drop a signal before anything else happens, logging
     (and where useful alerting) why. True when the signal must not run."""
+    # The broker refused to configure this worker. Not recorded as an attempt, so
+    # the replay in the ACK that ends this can still execute it.
+    if self._not_accepted_for(signal):
+      log.warning(
+        "[%s Process] Signal SKIPPED — not configured by the broker (%s) | %s | %s",
+        self.name,
+        self._handshake_error,
+        signal.symbol,
+        signal.action.value,
+      )
+      return True
+
     # signal_id is unique per action, so one already attempted must not place a
     # second order when it is delivered again.
     if signal.signal_id:
@@ -485,20 +498,18 @@ class BaseSignalProcessor(
       return True
 
     # Unknown-strategy guard: a signal whose strategy has no isolation handle
-    # (FOREX: no strategy_magic_map entry) can't be routed — every code path
+    # (FOREX: no strategy_magic_map entry) can't be routed. Every code path
     # downstream calls _magic_for and would raise KeyError deep in the executor,
     # bubbling up as an unhandled "manual reconciliation may be required" error.
-    # Skip cleanly with an operator alert so the misconfig (subscribed on NATS
-    # but not mapped) is visible and correctable. Crypto's _magic_for returns
+    # Skip cleanly with an operator alert so the misconfig (sent by the broker
+    # but not mapped there) is visible and correctable. Crypto's _magic_for returns
     # None, so this is a no-op there.
     try:
       self._magic_for(signal.strategy)
     except (KeyError, ValueError) as exc:
-      reason = f"Unknown strategy '{signal.strategy}' — no strategy_magic_map entry."
+      reason = self._unknown_strategy_reason(signal.strategy)
       log.error(
-        "[%s Process] Signal SKIPPED — %s (%s) | %s | %s. "
-        "Map it on the broker (WORKER_CONNECTED_ACK.strategy_magic_map) or "
-        "remove it from NATS_SUBJECTS.",
+        "[%s Process] Signal SKIPPED — %s (%s) | %s | %s",
         self.name,
         reason,
         exc,
@@ -510,6 +521,44 @@ class BaseSignalProcessor(
       )
       return True
     return False
+
+  def _not_accepted_for(self, signal: SignalSchema) -> bool:
+    """Whether *signal* has to wait for the broker to accept this worker.
+
+    The broker may have refused it because its key belongs to another account,
+    and then the signals on this login are meant for that one. So nothing runs
+    but an exit of a position this worker tracks itself: elsewhere a FLAT closes
+    whatever is open on the symbol. Where positions are told apart by a magic
+    number even that has to wait, because the numbers come with the ACK.
+    """
+    if self._configured or self._handshake_error is None:
+      return False
+    if signal.action in _ENTRY_ACTIONS or self._live_positions_carry_strategy:
+      return True
+    try:
+      return not self.ctx.db_service.get_open_positions_for_flat(
+        strategy=signal.strategy, symbol=signal.symbol
+      )
+    except PositionStoreUnavailableError:
+      return True
+
+  def _unknown_strategy_reason(self, strategy: str) -> str:
+    """Why *strategy* has no magic number here, for whoever has to change that."""
+    number = (self._magic_map_due or {}).get(strategy)
+    if number is None:
+      return (
+        f"Unknown strategy '{strategy}' — no strategy_magic_map entry. The "
+        "broker's operator has to map it (/admin_magicmap) or take it away from "
+        "this worker (/admin_worker_strategies)."
+      )
+    in_use = self.settings.get("strategy_magic_map") or {}
+    holders = sorted(name for name, magic in in_use.items() if magic == number)
+    return (
+      f"Strategy '{strategy}' waits for its magic number {number}: a position of "
+      f"{', '.join(holders)} is still open under it. It trades once that is "
+      "closed, or when the broker's operator gives it another number "
+      "(/admin_magicmap)."
+    )
 
   def _already_attempted(self, signal: SignalSchema) -> bool:
     """Whether *signal* must not reach the broker again. The one dedup rule,
@@ -964,21 +1013,6 @@ class BaseSignalProcessor(
     Settings._validate_market_requirements)."""
     return self.settings.get("account_id") or None
 
-  @property
-  def _private_admin_subject(self) -> Optional[str]:
-    """This worker's private ADMIN subject: ``ADMIN.<market>.<gateway>.<account_id>``.
-
-    The broker publishes an account-scoped FLAT here (instead of fanning it out
-    on the public ``ADMIN`` subject) so only this worker receives it. Returns
-    None when the identity is incomplete — there is nothing unique to subscribe
-    to, so the worker relies on the public subject alone."""
-    if not (self._market_type and self._gateway_value and self._account_id):
-      return None
-    return (
-      f"{NatsSubjectEnum.ADMIN.value}."
-      f"{self._market_type}.{self._gateway_value}.{self._account_id}"
-    )
-
   # Settings key holding this market's gateway enum (exchange / platform).
   # Concrete processors set it so the WORKER_CONNECTED handshake can report the
   # gateway name without the base knowing the per-market field.
@@ -990,12 +1024,6 @@ class BaseSignalProcessor(
     market-specific setting named by ``_gateway_setting_key``."""
     g = self.settings.get(self._gateway_setting_key)
     return getattr(g, "value", None) or str(g or "")
-
-  def _subscribed_strategies(self) -> list[str]:
-    """Strategy names this worker subscribes to (from ``NATS_SUBJECTS`` minus
-    the control subjects). Shipped in WORKER_CONNECTED so the broker knows which
-    strategies to scope the ACK's magic map and signal replay to."""
-    return parse_strategy_subjects(self.settings.get("nats_subjects", "") or "")
 
   # ── Helpers ───────────────────────────────────────────────────────────── #
 
