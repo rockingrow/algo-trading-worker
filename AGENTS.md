@@ -48,6 +48,9 @@ two readings of the request would lead to different work.
   `scripts/init_env.py`, the key list in `tests/test_settings_validation.py` and, when
   execution uses it, `ExecutionConfig` in `worker/gateways/config.py`. Miss one and the
   setting silently does nothing in a child process.
+- **A version or dependency change in `pyproject.toml` relocks `uv.lock` in the same
+  commit** (`uv lock`). `make lock-check` catches a stale one only before any
+  `uv run`, which rewrites the lockfile silently.
 - **A schema change is additive** and goes through the guarded `ALTER TABLE` pattern in
   `worker/db/schema.py`, so an existing database upgrades in place.
 - English for comments, docstrings, identifiers, log and exception strings, and every
@@ -77,7 +80,7 @@ two readings of the request would lead to different work.
 ```bash
 make install-dev                                              # uv sync --dev
 uv run pytest tests/gateways/test_signal_handler.py -q        # one file while iterating
-uv run ruff check . && uv run pytest -q                       # before handing back
+make check                                                    # before handing back: lock, ruff, tests
 make init                                                     # interactive .env bootstrap
 make start                                                    # FastAPI host, needs a real .env
 ```
@@ -89,7 +92,8 @@ make start                                                    # FastAPI host, ne
   pass in a checkout without `.env`. The output prints account settings, so do not paste
   it. Any other failure is yours until the same command fails on the base branch too.
 - `MetaTrader5` installs on Windows only. Elsewhere, add
-  `--ignore=tests/gateways/forex/mt5/test_close_detector.py` and say so in the report.
+  `--ignore=tests/gateways/forex/mt5/test_close_detector.py` and say so in the report:
+  run `make lock-check`, then ruff and pytest by hand.
 
 The final report covers every change made, each command run with its result, and
 whatever failed, was skipped, assumed or left untested.

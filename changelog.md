@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`uv.lock` records version 1.3.3.** The version was bumped without relocking, so every `uv run` rewrote the lockfile and left the checkout modified.
+
 - **An open MT5 position keeps the magic number it was opened under.** When the broker changes a strategy's number, or gives it to another strategy, the worker uses the new one only after that position is closed, also across a restart. Before, the position could no longer be found, and its TP, SL and FLAT did nothing.
 
 - **A worker the broker did not configure no longer opens positions, and it asks again.** After a `WORKER_CONNECTED_ERROR` (a refused key, missing settings, a database the broker could not read) the worker used to carry on without magic numbers or leverage until somebody restarted it. It now runs no signal (a CRYPTO worker still runs the exits of positions it tracks itself) and repeats the handshake every 30 seconds, also when applying the broker's answer failed half way. Position tracking and trade reports start once the broker accepts the worker: an MT5 worker without magic numbers would book its live positions as closed, and the broker drops the reports of a key it refused. An `ADMIN FLAT` that reaches an MT5 worker in that state is refused with an error instead of marking open positions as closed.
@@ -26,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The broker can change this worker's strategies and magic numbers while it runs.** It sends the new list with the magic numbers it needs, and the change applies from the next signal without a reconnect. Entries of a strategy that was taken away stop; while a position of it is open, its TP, SL and FLAT still arrive and its magic number is kept.
 
 - **`tls://` in `NATS_URL`** connects to a broker published on the internet behind a TLS proxy, such as Tailscale Funnel.
+
+- **`make check` and `make lock-check`.** `check` runs the lockfile check, ruff and the tests; `lock-check` fails when `uv.lock` no longer matches `pyproject.toml`.
 
 - **A refused or revoked key is reported in plain words**, once, in the management chat: ask the broker's operator for a new one, and check open positions yourself, because nothing arrives until then.
 
