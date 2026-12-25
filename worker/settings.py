@@ -89,8 +89,15 @@ def is_market_closed(now: Optional[datetime] = None) -> bool:
 # on the main :class:`Settings`. ``serialization_alias`` keeps ``model_dump``
 # emitting the original flat keys, so :meth:`Settings.flat_dump` reproduces the
 # exact legacy ``settings_dict`` every downstream consumer already expects.
+#
+# A refused setting is reported without its input: the text is printed at
+# startup, and for a check on a whole group pydantic would quote every value it
+# read from .env, secrets included.
 _GROUP_CONFIG = SettingsConfigDict(
-  env_file=".env", env_file_encoding="utf-8", extra="ignore"
+  env_file=".env",
+  env_file_encoding="utf-8",
+  extra="ignore",
+  hide_input_in_errors=True,
 )
 
 
@@ -509,7 +516,10 @@ class Settings(BaseSettings):
   """
 
   model_config = SettingsConfigDict(
-    env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    env_file=".env",
+    env_file_encoding="utf-8",
+    extra="ignore",
+    hide_input_in_errors=True,
   )
 
   market_type: MarketTypeEnum = MarketTypeEnum.FOREX

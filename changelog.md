@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Breaking: the worker connects with a key of its own, and `NATS_SUBJECTS` is gone.** `NATS_USER` and `NATS_TOKEN` are now required: the worker name and key the broker's operator gets from the Telegram bot (`/admin_worker_add`). The shared token no longer works, and neither does a broker that runs without `NATS_USER=broker`, so update the worker when the broker switches. The strategies are chosen on the broker; a leftover `NATS_SUBJECTS` in `.env` is ignored. The key works for the first trading account that uses it. Do not put the login in `NATS_URL`: the worker logs that address and sends it to the management chat.
 
+### Security
+
+- **A refused setting no longer prints configuration values.** When a setting was refused at startup, the error quoted its input, and for a check on a whole group (a blank `NATS_TOKEN` beside `NATS_USER`, a missing MT5 credential) that was values read from `.env`, secrets included, cut only in the middle. It now names the setting or settings group and the reason, without the input. **What was already printed stays in console output and anything that captured it: rotate any secret that appears there.**
+
 ### Removed
 
 - **`BROKER_API_URL` and `BROKER_API_KEY`.** The worker required them and never used them. The key opens the broker's whole admin API, including issuing worker keys, so it does not belong on a worker's machine: delete both lines from `.env`, and have the broker's operator change the key if a real one was in there.
