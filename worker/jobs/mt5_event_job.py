@@ -154,11 +154,14 @@ class MT5EventJob:
     notifier: MessageSenderProtocol,
     poll_interval: int = _POLL_INTERVAL,
     is_connected: Optional[Callable[[], bool]] = None,
+    weekend_trading: bool = False,
   ) -> None:
     """*magic_numbers* should be a **callable** returning the magics this worker
     currently owns (``ForexExecutor.owned_magics``); a plain set is accepted and
     frozen for tests. *is_connected* reports the platform connection and gates
     polling — without it the job assumes the terminal is always reachable.
+    *weekend_trading* (``FOREX_WEEKEND_TRADING``) keeps the normal cadence while
+    disconnected over the weekend, because the connection is not parked then.
     """
     self._magics_fn: Callable[[], Set[int]] = (
       magic_numbers
@@ -166,6 +169,7 @@ class MT5EventJob:
       else (lambda frozen=set(magic_numbers): frozen)
     )
     self._is_connected = is_connected
+    self._weekend_trading = weekend_trading
     self._db = db_service
     self._notifier = notifier
     self._poll_interval = poll_interval
@@ -253,7 +257,9 @@ class MT5EventJob:
     while the connection is parked for the market's weekly maintenance, otherwise
     the normal cadence so polling resumes as soon as the health thread
     reconnects."""
-    return MT5_HEALTH_INTERVAL_WEEKEND if is_market_closed() else self._poll_interval
+    if not self._weekend_trading and is_market_closed():
+      return MT5_HEALTH_INTERVAL_WEEKEND
+    return self._poll_interval
 
   def _current_magics(self) -> Set[int]:
     """The magics this worker owns, resolved fresh on every scan.

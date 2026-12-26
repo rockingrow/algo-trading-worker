@@ -353,7 +353,9 @@ class FakePlatformGateway:
   def get_account_footer(self, account_id=None):
     return "FOOTER"
 
-  def create_close_detection_job(self, magic_numbers, db_service, notifier):
+  def create_close_detection_job(
+    self, magic_numbers, db_service, notifier, weekend_trading=False
+  ):
     return None
 
   # ── Data ──────────────────────────────────────────────────────────────── #

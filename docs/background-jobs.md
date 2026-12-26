@@ -40,7 +40,7 @@ On each event the job then:
 
 When `positions_get()` returns `None` (terminal offline), the scan is skipped and `seen_tickets` is left untouched. This prevents false-positive "position closed" events and ensures that once MT5 comes back online, any positions that were closed during the outage are detected on the next scan.
 
-Polling is gated on the **live connection** (`MT5Gateway.is_connected`), not on the FOREX calendar: once the health thread parks the connection for the weekend the job idles rather than logging a "terminal offline" warning every 5 s, but while the terminal is up it keeps scanning — including right through the weekend window, where 24/7 instruments still trade. See [FOREX weekend market-closed handling](forex.md#forex-weekend-market-closed-handling).
+Polling is gated on the **live connection** (`MT5Gateway.is_connected`), not on the FOREX calendar: once the health thread parks the connection for the weekend the job idles rather than logging a "terminal offline" warning every 5 s, but while the terminal is up it keeps scanning — including right through the weekend window, where 24/7 instruments still trade. With `FOREX_WEEKEND_TRADING=true` the connection is never parked, and a disconnect during the window keeps the 5 s cadence. See [FOREX weekend market-closed handling](forex.md#forex-weekend-market-closed-handling).
 
 The job shares the process-level `stop_event` (`multiprocessing.Event`) with the health-check thread and the NATS loop, so it shuts down cleanly as part of the normal worker lifecycle — no independent restart mechanism is needed.
 
@@ -90,7 +90,7 @@ The slot key is deliberately conservative: it can only ever *prevent* a reconcil
 
 `MT5Gateway.get_positions` maps `positions_get() → None` (terminal offline) to an empty list, which is indistinguishable from a genuinely flat account and would otherwise reconcile the entire book. Scans are therefore skipped whenever the platform is not connected, **including a re-check before an empty position list is trusted**.
 
-Connectivity — not `is_market_closed()` — is the gate. Scans used to be skipped for the whole weekend window on the assumption that nothing can trade then; 24/7 instruments break that assumption, and a close there went unreconciled all weekend. Only the *cadence* still consults the calendar: the job idles at `MT5_HEALTH_INTERVAL_WEEKEND` when the market is closed **and** the connection has actually been parked, and keeps the normal 60 s cadence otherwise (including a weekday disconnect, so it resumes the moment the health thread reconnects).
+Connectivity — not `is_market_closed()` — is the gate. Scans used to be skipped for the whole weekend window on the assumption that nothing can trade then; 24/7 instruments break that assumption, and a close there went unreconciled all weekend. Only the *cadence* still consults the calendar: the job idles at `MT5_HEALTH_INTERVAL_WEEKEND` when the market is closed **and** the connection has actually been parked, and keeps the normal 60 s cadence otherwise (including a weekday disconnect, so it resumes the moment the health thread reconnects). `FOREX_WEEKEND_TRADING=true` keeps the 60 s cadence over the weekend too.
 
 ### Missed-close handling (`ForexSignalProcessor._on_missed_close`)
 
