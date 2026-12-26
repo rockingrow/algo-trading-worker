@@ -5,6 +5,7 @@ from typing import Any, Dict, Optional
 
 import MetaTrader5 as mt5
 
+from worker.gateways.forex.mt5.terminal_process import kill_terminal
 from worker.logger import get_logger
 from worker.utils.logging import build_account_footer
 
@@ -22,6 +23,9 @@ class MT5:
     self.password = password
     self.path = path
     self.account_name: Optional[str] = None
+    # Executable of the terminal the package picked, for a restart when no path
+    # is configured. Learned at connect: a hung terminal can no longer tell.
+    self._detected_path: Optional[str] = None
 
   def connect(self) -> bool:
     """Initialize and connect to the MT5 Terminal."""
@@ -55,6 +59,7 @@ class MT5:
         account_info = mt5.account_info()
         if account_info:
           self.account_name = account_info.name
+        self._remember_terminal_path()
 
         logger.info(
           f"Connected to MT5 Server: {self.server} (Account: {self.login}, Name: {self.account_name})"
@@ -69,6 +74,11 @@ class MT5:
     except Exception as e:
       logger.exception(f"Unexpected error during MT5 connection: {e}")
       return False
+
+  def _remember_terminal_path(self) -> None:
+    info = mt5.terminal_info()
+    if info is not None and info.path:
+      self._detected_path = os.path.join(info.path, "terminal64.exe")
 
   def get_account_status(self) -> Optional[Dict[str, Any]]:
     """Retrieve account status: Balance, Equity, etc."""
@@ -142,46 +152,44 @@ class MT5:
     return False
 
   def restart_terminal(self, startup_wait: float = 15.0) -> bool:
-    """Kill terminal64.exe and relaunch it from self.path.
+    """Kill our terminal and relaunch it.
 
+    Ours is the one running from ``self.path`` or, with no path configured, the
+    one the last connection used. Other terminals on the host are left alone (see
+    :mod:`.terminal_process`). Without a usable path nothing is killed: ours could
+    neither be told apart from the others nor be started again.
+
+    Returns False, launching nothing, when our terminal could not be killed.
     Returns True if the executable was successfully relaunched (not necessarily
     authenticated yet — caller should follow up with reconnect()).
     """
-    try:
-      kill = subprocess.run(
-        ["taskkill", "/F", "/IM", "terminal64.exe"],
-        capture_output=True,
-        text=True,
-      )
-      if kill.returncode == 0:
-        logger.info("terminal64.exe killed successfully.")
-      else:
-        # Process not found is fine — it may have already crashed.
-        logger.warning(
-          "taskkill output: %s",
-          (kill.stderr or kill.stdout).strip(),
-        )
-    except Exception as e:
-      logger.warning("Failed to kill terminal64.exe: %s", e)
-
-    # Let the OS finish cleaning up before we relaunch.
-    time.sleep(2.0)
-
-    if not self.path:
+    path = self.path or self._detected_path
+    if not path:
       logger.error(
         "MT5 path not configured — cannot relaunch terminal64.exe automatically."
       )
       return False
 
-    if not os.path.isfile(self.path):
-      logger.error("terminal64.exe not found at configured path: %s", self.path)
+    if not os.path.isfile(path):
+      logger.error("terminal64.exe not found at path: %s", path)
       return False
 
     try:
-      subprocess.Popen([self.path])
+      if not kill_terminal(path):
+        # Not running is fine — it may have already crashed.
+        logger.warning("No terminal running from %s was killed.", path)
+    except Exception as e:
+      logger.error("Failed to kill the terminal at %s: %s", path, e)
+      return False
+
+    # Let the OS finish cleaning up before we relaunch.
+    time.sleep(2.0)
+
+    try:
+      subprocess.Popen([path])
       logger.info(
         "terminal64.exe relaunched from %s — waiting %.0fs for startup...",
-        self.path,
+        path,
         startup_wait,
       )
       time.sleep(startup_wait)
