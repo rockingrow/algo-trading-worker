@@ -163,7 +163,13 @@ Set `FOREX_WEEKEND_TRADING=true` (default `false`) for an account that trades 24
 - `MT5EventJob` and `forex-reconcile` keep their normal cadence while disconnected, so they resume as soon as the connection is back.
 - The listener gets its weekday reconnect budget (3 attempts, 5 s apart).
 
-The setting covers the connection, not chosen symbols: a signal on a symbol whose market is closed is still sent, and the broker refuses it. If the broker takes its trade server offline during the weekend, expect the weekday disconnect notices and terminal restarts until it is back. A restart kills **every** `terminal64.exe` on the machine, including terminals of other accounts. The value is read at startup, so restart the worker after changing it.
+The setting covers the connection, not chosen symbols: a signal on a symbol whose market is closed is still sent, and the broker refuses it. If the broker takes its trade server offline during the weekend, expect the weekday disconnect notices and terminal restarts until it is back. The value is read at startup, so restart the worker after changing it.
+
+### Terminal restart
+
+When 15 reconnect attempts fail, `forex-health` kills the terminal and starts it again. It kills only the processes that run from `MT5_PATH` (with a blank path, from the terminal the last connection used), so terminals of other accounts or services on the same host keep running. This needs a **separate MT5 installation per worker**: two workers with the same `MT5_PATH` share one terminal.
+
+Nothing is started when the terminal's path is unknown or names no file, or when Windows refuses the kill (a terminal started as administrator under a worker that was not). The worker then reports the failed restart on Telegram and the terminal has to be restarted by hand. The log has the reason.
 
 ### Reconnecting from the listener
 

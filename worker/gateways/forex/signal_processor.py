@@ -165,13 +165,14 @@ def _restart_terminal_and_reconnect(gateway, notifier, footer_fn, name, log) -> 
   """Kill/relaunch the terminal and retry the reconnect once more."""
   if not gateway.restart_terminal(startup_wait=15.0):
     log.error(
-      "[%s Health] terminal restart failed (path not configured or exe missing) — manual intervention required.",
+      "[%s Health] terminal restart failed (path unknown, exe missing or the kill was refused) — manual intervention required.",
       name,
     )
     notifier.send_message(
       _box(
         f"{DISCONNECTED} <b>{name} CRASHED</b>\n\n"
-        f"terminal restart failed — path not configured or exe missing.\n"
+        f"terminal restart failed — path unknown, exe missing or the kill was "
+        f"refused; the log has the reason.\n"
         f"Please restart the terminal manually.{footer_fn()}"
       )
     )
