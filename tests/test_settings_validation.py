@@ -11,6 +11,7 @@ from pydantic import SecretStr, ValidationError
 from worker.settings import (
   CryptoExchangeEnum,
   ForexPlatformEnum,
+  ForexSettings,
   MarketTypeEnum,
   NatsSettings,
   Settings,
@@ -36,6 +37,7 @@ _LEGACY_FLAT_KEYS = {
   "forex_allow_multi_positions_per_symbol",
   "forex_hedge_mode",
   "forex_max_risk_ratio",
+  "forex_weekend_trading",
   "crypto_exchange",
   "crypto_quote_asset",
   "crypto_api_key",
@@ -286,6 +288,21 @@ def test_max_risk_ratio_rejects_a_value_that_would_refuse_every_entry(monkeypatc
   monkeypatch.setenv("FOREX_MAX_RISK_RATIO", raw)
   with pytest.raises(ValidationError, match="FOREX_MAX_RISK_RATIO"):
     Settings(_env_file=None)
+
+
+# ── FOREX_WEEKEND_TRADING ─────────────────────────────────────────────────── #
+
+
+def test_weekend_trading_defaults_to_off(monkeypatch):
+  # The group itself, so a local .env that turns the setting on is not read.
+  monkeypatch.delenv("FOREX_WEEKEND_TRADING", raising=False)
+  assert ForexSettings(_env_file=None).weekend_trading is False
+
+
+def test_weekend_trading_reaches_the_child_process_dict(monkeypatch):
+  _forex_env(monkeypatch)
+  monkeypatch.setenv("FOREX_WEEKEND_TRADING", "true")
+  assert Settings(_env_file=None).flat_dump()["forex_weekend_trading"] is True
 
 
 @pytest.mark.parametrize(

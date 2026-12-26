@@ -9,7 +9,11 @@ logs and Telegram while the market is closed. A weekday disconnect still gets
 the full aggressive relaunch/reconnect path.
 """
 
+import inspect
 from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
 
 import worker.gateways.forex.signal_processor as sp
 from worker.settings import (
@@ -202,6 +206,107 @@ def test_connected_gateway_does_nothing(monkeypatch):
   assert gateway.reconnect_calls == []
   assert gateway.restart_calls == 0
   assert notifier.messages == []
+
+
+# ── FOREX_WEEKEND_TRADING: the window is handled like a weekday ───────────── #
+
+
+def test_weekend_trading_keeps_the_connection(monkeypatch):
+  monkeypatch.setattr(sp, "is_market_closed", lambda: True)
+  gateway = _FakeGateway(connected=True)
+  notifier = _FakeNotifier()
+  stop = _FakeStopEvent(iterations=2)
+
+  sp._health_thread(gateway, notifier, lambda: "", stop, sp.log, weekend_trading=True)
+
+  assert gateway.close_calls == 0
+  assert notifier.messages == []
+  assert stop.wait_intervals == [MT5_HEALTH_INTERVAL] * 2
+
+
+def test_weekend_trading_recovers_a_disconnect_like_a_weekday(monkeypatch):
+  monkeypatch.setattr(sp, "is_market_closed", lambda: True)
+  gateway = _FakeGateway(connected=False)
+  notifier = _FakeNotifier()
+
+  sp._health_thread(
+    gateway,
+    notifier,
+    lambda: "",
+    _FakeStopEvent(iterations=1),
+    sp.log,
+    weekend_trading=True,
+  )
+
+  assert gateway.reconnect_calls[0]["max_attempts"] == 15
+  assert gateway.restart_calls == 1
+  assert not any("Market Closed" in msg for msg in notifier.messages)
+
+
+def test_weekend_trading_gives_the_listener_the_weekday_budget(monkeypatch):
+  monkeypatch.setattr(sp, "is_market_closed", lambda: True)
+  gateway = _FakeGateway(connected=False, reconnect_result=False)
+  notifier = _FakeNotifier()
+
+  assert not sp._ensure_gateway_connected(
+    gateway, notifier, "", _NullLog(), weekend_trading=True
+  )
+  assert gateway.reconnect_calls == [{"max_attempts": 3, "delay_seconds": 5.0}]
+
+
+@pytest.mark.parametrize(
+  ("settings", "expected"),
+  [({}, False), ({"forex_weekend_trading": True}, True)],
+)
+def test_processor_hands_the_setting_to_every_consumer(monkeypatch, settings, expected):
+  """A consumer left out would still sleep through the weekend with the setting
+  on, and nothing would say so."""
+  monkeypatch.setattr(sp, "is_market_closed", lambda: True)
+  seen = {}
+
+  class _Thread:
+    def __init__(self, *, target, args, **kwargs):
+      seen["health"] = (
+        inspect.signature(target).bind(*args).arguments["weekend_trading"]
+      )
+
+    def start(self):
+      pass
+
+  class _ReconcileJob:
+    def __init__(self, *, market_closed_fn, **kwargs):
+      seen["reconcile"] = not market_closed_fn()
+
+    def start(self, stop_event=None):
+      pass
+
+  def _ensure(*args, weekend_trading):
+    seen["listener"] = weekend_trading
+    return True
+
+  def _close_job(**kwargs):
+    seen["close_job"] = kwargs["weekend_trading"]
+
+  monkeypatch.setattr(sp, "threading", SimpleNamespace(Thread=_Thread))
+  monkeypatch.setattr(sp, "ForexReconcileJob", _ReconcileJob)
+  monkeypatch.setattr(sp, "_ensure_gateway_connected", _ensure)
+
+  proc = sp.ForexSignalProcessor.__new__(sp.ForexSignalProcessor)
+  proc.settings = settings
+  proc._footer = ""
+  proc.gateway = SimpleNamespace(
+    get_account_footer=lambda: "", create_close_detection_job=_close_job
+  )
+  proc.executor = SimpleNamespace(owned_magics=set)
+  proc.ctx = SimpleNamespace(notifier=None, channel_notifier=None, db_service=None)
+  proc._serialized = lambda fn: fn
+
+  proc._start_broker_jobs(stop_event=None)
+  proc._ensure_connected()
+
+  assert seen == dict.fromkeys(
+    ("health", "reconcile", "listener", "close_job"), expected
+  )
 
 
 # ── Listener-side connection check (_ensure_gateway_connected) ────────────── #

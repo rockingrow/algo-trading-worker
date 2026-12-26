@@ -50,6 +50,7 @@ FOREX_KEYS = (
   "FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL",
   "FOREX_HEDGE_MODE",
   "FOREX_MAX_RISK_RATIO",
+  "FOREX_WEEKEND_TRADING",
 )
 CRYPTO_KEYS = (
   "CRYPTO_EXCHANGE",
@@ -96,6 +97,10 @@ DESCRIPTIONS = {
   "FOREX_MAX_RISK_RATIO": (
     "Reject an entry whose lot risks more than this many times the intended risk "
     "(0 = off, e.g. 1.5)"
+  ),
+  "FOREX_WEEKEND_TRADING": (
+    "Keep MT5 connected over the weekend for 24/7 symbols such as BTCUSD "
+    "(false -> disconnect Fri 22:00 to Sun 22:00 UTC)"
   ),
   "CRYPTO_EXCHANGE": "Crypto exchange gateway to use (currently BINANCE)",
   "CRYPTO_QUOTE_ASSET": "Quote asset appended to bare symbols (BTCUSD -> BTCUSDT)",

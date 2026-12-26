@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A FOREX worker can keep trading over the weekend (`FOREX_WEEKEND_TRADING`, off by default).** The worker closes its MT5 connection from Friday 22:00 to Sunday 22:00 UTC, which also cut off 24/7 symbols such as BTCUSD and ETHUSD: a stop or target hit there was not recorded until the connection came back, and a signal got a single reconnect attempt. With the setting at `true` the connection stays up and a disconnect is recovered as on a weekday. It covers the whole account, so the broker is what refuses an order on a symbol whose market is closed. Restart the worker after changing it.
+
 - **The broker can change this worker's strategies and magic numbers while it runs.** It sends the new list with the magic numbers it needs, and the change applies from the next signal without a reconnect. Entries of a strategy that was taken away stop; while a position of it is open, its TP, SL and FLAT still arrive and its magic number is kept.
 
 - **`tls://` in `NATS_URL`** connects to a broker published on the internet behind a TLS proxy, such as Tailscale Funnel.

@@ -852,7 +852,9 @@ class MT5Gateway(BasePlatformGateway):
 
   # ── Event ingestion ───────────────────────────────────────────────────── #
 
-  def create_close_detection_job(self, magic_numbers, db_service, notifier):
+  def create_close_detection_job(
+    self, magic_numbers, db_service, notifier, weekend_trading=False
+  ):
     from worker.jobs.mt5_event_job import MT5EventJob
 
     return MT5EventJob(
@@ -863,4 +865,5 @@ class MT5Gateway(BasePlatformGateway):
       # scanning through the FOREX weekend for 24/7 symbols, so the connection
       # (not the calendar) is what tells it there is nothing to read.
       is_connected=self.is_connected,
+      weekend_trading=weekend_trading,
     )

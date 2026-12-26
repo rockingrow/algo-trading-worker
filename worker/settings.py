@@ -229,6 +229,11 @@ class ForexSettings(BaseSettings):
   # of placed (see ``ForexExecutor.entry_risk_rejection``). 0 (default) disables
   # the check, so an existing worker trades as before until it is set.
   max_risk_ratio: float = _opt(0.0, "FOREX_MAX_RISK_RATIO", "forex_max_risk_ratio")
+  # Keep the platform connection up over the FOREX weekend window (see
+  # :func:`is_market_closed`) for an account that trades 24/7 instruments such as
+  # BTCUSD: the window is then handled like any weekday. Default False parks the
+  # connection, which suits an account whose trade server goes offline.
+  weekend_trading: bool = _opt(False, "FOREX_WEEKEND_TRADING", "forex_weekend_trading")
 
   @field_validator("max_risk_ratio")
   @classmethod
