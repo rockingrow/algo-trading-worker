@@ -85,6 +85,25 @@ With the payload above, the worker executes against the SL/TP/quantity exactly a
 }
 ```
 
+## Exits that have to wait
+
+A strategy sends each exit once and then takes the position for closed. So `TP1`, `TP2`, `TP`, `SL`, `R_SL` and `FLAT` are written to [`pending_exits`](database.md#pending_exits--exits-not-carried-out-yet) before they are tried, bound to the `positions` row that is open at that moment, and deleted once settled (`worker/gateways/pending_exits.py`).
+
+| Situation | What happens |
+| --- | --- |
+| The platform is not connected | The exit waits, with one `Exit Waiting` message, and runs when the platform is back or after a restart |
+| Its position is closed by then, or another one is open instead | Nothing is sent; `Exit Not Needed` |
+| A full close is refused, fails or gets no answer | Tried again after 15 s, then 30, 60, 120, 240, 480 and every 600 s, until the position is closed. A new exit for the position cuts the pause short. The operator is told once; every attempt is in `position_logs` |
+| The platform cannot say what is open, so nothing was sent | Tried again after 30 s, `TP1` included |
+| `TP1` is refused, or the worker stopped while sending it | Not sent again: each `TP1` closes another part. The operator is told |
+| `BLOCK_SIGNAL` is on | Exits already waiting are held until `ALLOW_SIGNAL`. New ones are skipped, as before |
+| No tracked position matches | Tried once if the platform is connected. If not, it is not kept: logged as `FAILED` and reported as `Exit Not Executed` |
+
+- **There is no age limit.** The position it belongs to is still open, its strategy considers it closed and will not ask again. The 60-second limit on signals the *broker* replays stays: nothing ties those to a position. A late `TP1` behaves like any other: if the price has fallen back past the entry, the stop cannot be moved to breakeven and the rest of the position is closed as well.
+- **Order.** Exits of one position run in the order they arrived, and one that still waits holds back the later ones. Waiting exits run before a new entry.
+- **Entries never wait.** An entry that finds the platform disconnected is recorded as `REJECTED`.
+- **CRYPTO** has no connection to lose, but an exchange that does not answer is treated the same way.
+
 ## Signal-cycle notifications
 
 Two ids travel on every signal and they answer different questions:

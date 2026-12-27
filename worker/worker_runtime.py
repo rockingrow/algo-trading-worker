@@ -36,7 +36,8 @@ def _report_unresolved_attempts(
 
   An ``ATTEMPTING`` row means the worker called the broker and died, or could
   not write the answer. The position may be live or may not exist, and because
-  nothing can be concluded the signal is deliberately *not* replayed — so
+  nothing can be concluded an entry is deliberately *not* replayed (a full close
+  still waiting in ``pending_exits`` is) — so
   without this alert the trade would sit unreconciled and silent. Run at startup
   because that is exactly when the previous process's unfinished work is
   visible.
@@ -55,7 +56,7 @@ def _report_unresolved_attempts(
   more = f" and {len(rows) - 10} more" if len(rows) > 10 else ""
   log.critical(
     "[%s Process] %d signal attempt(s) have no recorded outcome: %s%s. A position "
-    "may be live for each. They will not be replayed — check the broker.",
+    "may be live for each. An entry is not replayed — check the broker.",
     label,
     len(rows),
     summary,
@@ -66,8 +67,8 @@ def _report_unresolved_attempts(
       f"⚠️ <b>[{label}] {len(rows)} signal attempt(s) with no recorded outcome</b>\n\n"
       f"{summary}{more}\n\n"
       "The worker called the broker but never recorded the answer (a crash "
-      "mid-order). A position may be live and untracked for each. These signals "
-      "are not replayed automatically — check the broker."
+      "mid-order). A position may be live and untracked for each. An entry is not "
+      "replayed automatically — check the broker."
     )
   except Exception:
     log.exception("[%s Process] Could not notify unresolved signal attempts.", label)

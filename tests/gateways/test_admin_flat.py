@@ -100,6 +100,10 @@ class FakePresenter:
   def signals_allowed(footer):
     return "Signals Allowed"
 
+  @staticmethod
+  def admin_flat_not_executed(reason, footer):
+    return f"flat not executed: {reason}"
+
 
 class FakeCycleNotifier:
   """Stand-in for CycleNotifier — owns an action only when it has a uxid."""
@@ -156,6 +160,7 @@ class FakeProc:
       channel_notifier=SimpleNamespace(
         send_message=lambda m: self.notifications.append(m)
       ),
+      notifier=SimpleNamespace(send_message=lambda m: self.notifications.append(m)),
       cycle_notifier=self.cycle,
     )
 
@@ -575,6 +580,10 @@ def test_not_connected_short_circuits():
   proc._handle_admin_message(_payload())
   assert proc.executor.closed == []
   assert proc.db.flat_calls == []
+  # Never kept for later, so whoever sent it has to know.
+  assert proc.notifications == [
+    "flat not executed: The trading platform is not connected"
+  ]
 
 
 # ── the stored entry signal survives a FLAT (so the broker can still match) ───

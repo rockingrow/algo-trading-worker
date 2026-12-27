@@ -24,6 +24,7 @@ the lifecycle, the dispatch and the SIGNAL path:
   ``ALLOW_SIGNAL``;
 * :mod:`worker.gateways.system_messages` — SYSTEM, the ``WORKER_CONNECTED``
   handshake and its ACK;
+* :mod:`worker.gateways.pending_exits` — exits kept until they are carried out;
 * :mod:`worker.gateways.trade_notifications` — the per-trade cycle messages.
 
 Every message, and the ACK applied from the reconnect thread, runs under
@@ -39,7 +40,7 @@ import json
 import threading
 import time
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from pydantic import ValidationError
 
@@ -50,6 +51,7 @@ from worker.gateways.admin_commands import AdminCommandsMixin
 from worker.gateways.config import ExecutionConfig
 from worker.gateways.errors import PositionsUnavailableError
 from worker.gateways.market_strategy import MarketStrategyFactory
+from worker.gateways.pending_exits import NOT_CONNECTED, PendingExitsMixin
 from worker.gateways.signal_handler import SignalHandler
 from worker.gateways.system_messages import SystemMessagesMixin
 from worker.gateways.trade_notifications import (
@@ -68,7 +70,11 @@ from worker.schemas.job_schema import AttemptOutcomeEnum, LogAuthorEnum
 from worker.schemas.nats_schema import NatsSubjectEnum
 from worker.schemas.position_schema import PositionStatusEnum
 from worker.schemas.signal_schema import SignalActionEnum, SignalSchema
-from worker.schemas.trade_result import TradeResult, is_outcome_unknown
+from worker.schemas.trade_result import (
+  TradeFailureEnum,
+  TradeResult,
+  is_outcome_unknown,
+)
 from worker.services.nats_service import NATSPublisher, NATSSubscriber
 from worker.settings import (
   MarketTypeEnum,
@@ -88,7 +94,11 @@ _ENTRY_ACTIONS = (SignalActionEnum.LONG, SignalActionEnum.SHORT)
 
 
 class BaseSignalProcessor(
-  AdminCommandsMixin, SystemMessagesMixin, TradeNotificationsMixin, ABC
+  AdminCommandsMixin,
+  SystemMessagesMixin,
+  PendingExitsMixin,
+  TradeNotificationsMixin,
+  ABC,
 ):
   """Template-method base for every ``<Market>SignalProcessor``.
 
@@ -268,6 +278,7 @@ class BaseSignalProcessor(
 
   def _start_jobs(self, stop_event) -> None:
     from worker.jobs.cdc_job import PositionCDC
+    from worker.jobs.pending_exit_job import PendingExitJob
 
     # Change-data-capture → NATS TRADE is shared by every market.
     PositionCDC(
@@ -278,6 +289,9 @@ class BaseSignalProcessor(
       gateway=self._gateway_value,
       **self._position_cdc_kwargs(),
     ).start(stop_event=stop_event)
+
+    # Exits the platform could not carry out, those of an earlier run included.
+    PendingExitJob(self._replay_pending_exits).start(stop_event)
 
     # Broker-specific jobs (health thread / terminal-close / user data stream).
     self._start_broker_jobs(stop_event)
@@ -330,16 +344,21 @@ class BaseSignalProcessor(
       )
       return
 
-    if not self._ensure_connected():
-      return
+    self._process_signal(signal, connected=self._ensure_connected)
 
-    self._process_signal(signal)
+  def _process_signal(
+    self, signal: SignalSchema, connected: Optional[Callable[[], bool]] = None
+  ) -> None:
+    """Execute one validated signal end-to-end: an exit through
+    :meth:`_process_exit`, an entry past the guards (:meth:`_entry_rejection`)
+    and through the handler, then persist and notify the outcome. Split out of
+    :meth:`_process_message` so each NATS subject (ADMIN / SYSTEM / signal) has
+    its own handler.
 
-  def _process_signal(self, signal: SignalSchema) -> None:
-    """Execute one validated, connection-checked signal end-to-end: apply the
-    entry guards (:meth:`_entry_rejection`), run it through the handler, then
-    persist and notify the outcome. Split out of :meth:`_process_message` so each
-    NATS subject (ADMIN / SYSTEM / signal) has its own handler."""
+    *connected* is asked once the signal is due to run. The live path passes
+    :meth:`_ensure_connected`, which may take a while to reconnect; the default
+    only looks, so that a replayed batch does not wait once per signal."""
+    connected = connected or self._is_connected
     self._reapply_magic_map()
     if self._signal_skipped(signal):
       return
@@ -373,23 +392,45 @@ class BaseSignalProcessor(
     )
 
     # Exits are never gated so a position can always be closed.
+    if signal.action not in _ENTRY_ACTIONS:
+      self._process_exit(signal, connected)
+      return
+
+    if not connected():
+      # Not kept, unlike an exit: later it would fill at a price nobody asked for.
+      self._reject_signal(
+        signal, f"{signal.symbol} {signal.action.value} rejected: {NOT_CONNECTED}."
+      )
+      return
+    # First what arrived first: an exit still waiting may close the very position
+    # the guards would refuse this entry for.
+    self._run_pending_exits()
+
     attempt_id: Optional[int] = None
-    reject_reason: Optional[str] = None
-    if signal.action in _ENTRY_ACTIONS:
-      try:
-        reject_reason = self._entry_rejection(signal)
-      except PositionStoreUnavailableError as exc:
-        # The guards could not read what is open, so they cannot clear the entry.
-        # A failure rather than a policy rejection: nothing was decided about the
-        # signal itself, and it stays retryable.
-        result = self._not_executed(signal, f"Position store unavailable: {exc}")
-      else:
-        if reject_reason is not None:
-          self._reject_signal(signal, reject_reason)
-          return
-        attempt_id, result = self._execute_recorded(signal)
+    try:
+      reject_reason = self._entry_rejection(signal)
+    except PositionStoreUnavailableError as exc:
+      # The guards could not read what is open, so they cannot clear the entry.
+      # A failure rather than a policy rejection: nothing was decided about the
+      # signal itself, and it stays retryable.
+      result = self._not_executed(signal, f"Position store unavailable: {exc}")
     else:
+      if reject_reason is not None:
+        self._reject_signal(signal, reject_reason)
+        return
       attempt_id, result = self._execute_recorded(signal)
+    self._report_outcome(signal, result, attempt_id)
+
+  def _report_outcome(
+    self,
+    signal: SignalSchema,
+    result: TradeResult,
+    attempt_id: Optional[int],
+    *,
+    notify: bool = True,
+  ) -> None:
+    """Record what the broker answered, update the position and, with *notify*,
+    tell the channel."""
     footer = self._current_footer()
 
     self._record_attempt_outcome(signal, result, attempt_id)
@@ -417,6 +458,8 @@ class BaseSignalProcessor(
       msg = self.presenter.order_failed(signal, result, footer)
       outcome = CycleOutcomeEnum.FAILED
 
+    if not notify:
+      return
     self._notify_trade(
       signal,
       msg,
@@ -732,7 +775,7 @@ class BaseSignalProcessor(
       signal.symbol,
       signal.action.value,
     )
-    return TradeResult.fail(reason)
+    return TradeResult.fail(reason, failure=TradeFailureEnum.NOT_SENT)
 
   def _persist_success(self, signal: SignalSchema, result: dict, footer: str) -> None:
     action_val = signal.action.value
@@ -922,7 +965,7 @@ class BaseSignalProcessor(
       return None
 
   def _reject_signal(self, signal: SignalSchema, reason: str) -> None:
-    """Handle a policy-rejected entry end-to-end without touching the broker.
+    """Handle an entry that is not sent, end-to-end, without touching the broker.
 
     Records the rejection in the append-only log and as a REJECTED position row (so
     :class:`PositionCDC` forwards it to the broker on the TRADE subject with status
@@ -1064,6 +1107,13 @@ class BaseSignalProcessor(
     """Verify/restore the broker connection before acting. Default: always ready.
 
     Overridden by brokers that hold a persistent connection (MT5) to reconnect.
+    """
+    return True
+
+  def _is_connected(self) -> bool:
+    """Whether the platform can be used right now, without trying to change that.
+
+    Default: always, for a market that connects anew for every request.
     """
     return True
 

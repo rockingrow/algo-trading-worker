@@ -9,6 +9,7 @@ only touched one of them. It is now split into role-specific protocols so each
 client depends on the narrowest contract it needs (Interface Segregation):
 
   * :class:`PositionStoreProtocol`     — what ``SignalHandler`` needs.
+  * :class:`PendingExitStoreProtocol`   — what the exit queue needs.
   * :class:`NotificationOutboxProtocol` — what the outbox enqueue path needs.
   * :class:`CycleRecordStoreProtocol`   — what the signal-cycle recorder writes.
   * :class:`CycleDispatchStoreProtocol` — what the cycle dispatcher drains.
@@ -66,6 +67,20 @@ class SignalAttemptStoreProtocol(Protocol):
   def stale_signal_attempts(
     self, older_than_seconds: int = 120
   ) -> List[Dict[str, Any]]: ...
+
+
+class PendingExitStoreProtocol(Protocol):
+  """Exits that wait for their position to be closed. Every method raises when
+  the store cannot answer."""
+
+  def add_pending_exit(
+    self, *, position_id: int, market_type: str, signal_id: Optional[str], signal: str
+  ) -> Optional[int]: ...
+  def get_pending_exits(self, market_type: str) -> List[Dict[str, Any]]: ...
+  def begin_exit_attempt(self, exit_id: int, retry_after: int) -> None: ...
+  def postpone_exit(self, exit_id: int, retry_after: int, attempts: int) -> None: ...
+  def set_exit_waiting(self, exit_id: int, reason: str) -> None: ...
+  def delete_pending_exit(self, exit_id: int) -> None: ...
 
 
 class PositionSyncStoreProtocol(Protocol):

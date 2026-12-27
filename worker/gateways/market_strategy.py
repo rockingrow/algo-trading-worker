@@ -26,6 +26,7 @@ from abc import ABC, abstractmethod
 from typing import Any, List, Optional
 
 from worker.gateways.config import ExecutionConfig
+from worker.gateways.errors import PositionsUnavailableError
 from worker.gateways.position_matching import filter_by_ticket
 from worker.interfaces.executor_protocol import TradeExecutorProtocol
 from worker.logger import get_logger
@@ -317,12 +318,19 @@ class ExecutorBackedMarket(BaseMarketStrategy):
       )
       return close_result
 
-    sl_result = self._executor.update_position_sl(
-      symbol=symbol,
-      new_sl=pos.price_open,
-      position_ticket=pos.ticket,
-      strategy=signal.strategy,
-    )
+    try:
+      sl_result = self._executor.update_position_sl(
+        symbol=symbol,
+        new_sl=pos.price_open,
+        position_ticket=pos.ticket,
+        strategy=signal.strategy,
+      )
+    except PositionsUnavailableError as exc:
+      # Callers read this error as "nothing was sent", which stopped being true
+      # with the partial close: a repeated TP1 would close a second part.
+      raise RuntimeError(
+        f"TP1 closed its part, but the stop was not moved to breakeven: {exc}"
+      ) from exc
     close_result["sl_update"] = sl_result
 
     if not sl_result.get("success"):

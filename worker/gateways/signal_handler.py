@@ -145,6 +145,23 @@ class SignalHandler:
         )
     return positions[0]
 
+  def tracked_position(self, signal: SignalSchema) -> Optional[Dict[str, Any]]:
+    """The open row *signal* belongs to, found the way an exit finds it."""
+    return self._get_db_position(
+      signal.strategy, signal.symbol, signal_uxid=self._uxid_scope(signal)
+    )
+
+  def position_is_live(self, signal: SignalSchema, position: Dict[str, Any]) -> bool:
+    """Whether the broker still holds *position*, the tracked row of *signal*.
+
+    Raises when the broker cannot say."""
+    ticket = position["ref_source_id"] if self._uxid_scope(signal) else None
+    return bool(
+      self.strategy.get_open_positions(
+        signal.symbol, strategy=signal.strategy, position_ticket=ticket
+      )
+    )
+
   # ------------------------------------------------------------------ #
   #  Template: DB lookup + MT5 guard + inject source_ticket              #
   # ------------------------------------------------------------------ #

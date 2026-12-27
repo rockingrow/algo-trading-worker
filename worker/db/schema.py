@@ -212,6 +212,33 @@ _POSITION_LOGS_SIGNAL_ID_INDEX = """
         WHERE signal_id IS NOT NULL
 """
 
+# Exit signals whose position is still open: written before the broker is called
+# and deleted once settled, so an exit survives a platform that is offline and a
+# worker that restarts. ``position_id`` is ``positions.id``, not a broker ticket:
+# it names one row for good, which is what keeps a late exit away from a position
+# opened after it. ``attempts`` is raised before each send, so it also counts a
+# send the worker died in.
+_PENDING_EXITS_TABLE = """
+    CREATE TABLE IF NOT EXISTS pending_exits (
+        id              INTEGER  PRIMARY KEY AUTOINCREMENT,
+        position_id     INTEGER  NOT NULL,
+        market_type     TEXT     NOT NULL,
+        signal_id       TEXT,
+        signal          TEXT     NOT NULL,
+        attempts        INTEGER  NOT NULL DEFAULT 0,
+        next_attempt_at DATETIME,
+        waiting_reason  TEXT,
+        created_at      DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+"""
+
+# One row per signal, however often it is delivered. SQLite keeps NULLs distinct,
+# so signals without an id do not collide.
+_PENDING_EXITS_SIGNAL_INDEX = """
+    CREATE UNIQUE INDEX IF NOT EXISTS uidx_pending_exits_signal
+        ON pending_exits (market_type, signal_id)
+"""
+
 # positions / position_logs gained ``signal_id`` and later ``signal_uxid`` after
 # these tables first shipped, so a database created before either change has the
 # tables but not the columns. ``positions.sync_version`` came later still: the
@@ -260,6 +287,8 @@ def _create_tables(conn) -> None:
   conn.execute(_NOTIFICATION_CYCLE_CHATS_TABLE)
   conn.execute(_NOTIFICATION_CYCLE_CHATS_KEY_INDEX)
   conn.execute(_NOTIFICATION_CYCLE_CHATS_PENDING_INDEX)
+  conn.execute(_PENDING_EXITS_TABLE)
+  conn.execute(_PENDING_EXITS_SIGNAL_INDEX)
   _ensure_retrofit_columns(conn)
   conn.execute(_DROP_LEGACY_ONE_ACTIVE_INDEX)
   conn.execute(_ONE_ACTIVE_INDEX)

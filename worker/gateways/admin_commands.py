@@ -23,6 +23,7 @@ from pydantic import ValidationError
 
 from worker.db.errors import PositionStoreUnavailableError
 from worker.gateways.errors import PositionsUnavailableError
+from worker.gateways.pending_exits import NOT_CONNECTED
 from worker.gateways.trade_notifications import _as_text
 from worker.logger import get_logger
 from worker.schemas.admin_schema import (
@@ -79,6 +80,12 @@ class AdminCommandsMixin:
       # FLAT touches the broker (closes live positions), so it needs a live
       # connection; the signal-control toggles below do not.
       if not self._ensure_connected():
+        log.error("[ADMIN FLAT] Not carried out, nothing closed: %s.", NOT_CONNECTED)
+        self.ctx.notifier.send_message(
+          self.presenter.admin_flat_not_executed(
+            NOT_CONNECTED.capitalize(), self._current_footer()
+          )
+        )
         return
       self._handle_admin_flat(data, raw, private=private)
       return

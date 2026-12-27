@@ -19,7 +19,17 @@ from __future__ import annotations
 import html
 from typing import Optional
 
-from worker.icons import ALARM, GEAR, LOSS, PROFIT, REJECTED, SHIELD, STOP, SUCCESS
+from worker.icons import (
+  ALARM,
+  GEAR,
+  LOSS,
+  PROFIT,
+  REJECTED,
+  SHIELD,
+  STOP,
+  SUCCESS,
+  WARNING,
+)
 from worker.schemas.signal_schema import SignalActionEnum, SignalSchema
 from worker.services.notification_service import _box
 
@@ -356,6 +366,29 @@ class BaseMessagePresenter:
       f"Strategy: <b>{signal.strategy}</b>\n"
       f"Action: <b>{signal.action.value}</b>\n"
       f"Reason: <b>{html.escape(reason)}</b>\n"
+      f"{_DIVIDER}\n{footer}"
+    )
+
+  @staticmethod
+  def exit_notice(signal: SignalSchema, title: str, reason: str, footer: str) -> str:
+    """What became of an exit that was not carried out right away."""
+    return _box(
+      f"{WARNING} <b>{title}</b>\n\n"
+      f"Symbol: <b>{signal.symbol}</b>\n"
+      f"Strategy: <b>{signal.strategy}</b>\n"
+      f"Action: <b>{signal.action.value}</b>\n"
+      f"{html.escape(reason)}\n"
+      f"{_DIVIDER}\n{footer}"
+    )
+
+  @staticmethod
+  def admin_flat_not_executed(reason: str, footer: str) -> str:
+    """An ADMIN ``FLAT`` closed nothing. It is not kept for later, when it could
+    close positions opened after it was sent."""
+    return _box(
+      f"{WARNING} <b>Admin FLAT Not Executed</b>\n\n"
+      f"{html.escape(reason)}. <b>Nothing was closed</b>; send it again later or "
+      f"close by hand.\n"
       f"{_DIVIDER}\n{footer}"
     )
 

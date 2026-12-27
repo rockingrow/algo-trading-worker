@@ -49,6 +49,8 @@ class TradeFailureEnum(str, Enum):
   #: (a live position would go untracked). The signal path leaves such an
   #: attempt unresolved and alerts instead.
   OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
+  #: Nothing was sent: something the worker has to read first could not be read.
+  NOT_SENT = "NOT_SENT"
 
 
 # Declared fields exposed via mapping access (everything except the `extra` bag).

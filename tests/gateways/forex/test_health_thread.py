@@ -330,7 +330,7 @@ def test_listener_reconnect_is_bounded(monkeypatch):
 
   assert sp._ensure_gateway_connected(gateway, notifier, "", _NullLog()) is False
   assert gateway.reconnect_calls == [{"max_attempts": 3, "delay_seconds": 5.0}]
-  assert "signal dropped" in notifier.messages[-1]
+  assert "reconnect failed" in notifier.messages[-1]
 
 
 def test_listener_makes_one_quick_attempt_while_the_market_is_closed(monkeypatch):
