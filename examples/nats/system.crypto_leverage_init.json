@@ -1,7 +1,7 @@
 {
   "action": "CRYPTO_LEVERAGE_INIT",
   "account_id": "CRYPTO-BINANCE-7654321",
-  "timestamp": "2026-06-30T00:00:00+00:00",
+  "timestamp": "2026-06-30T00:00:00Z",
   "symbols": [
     "BTC",
     "ETH"

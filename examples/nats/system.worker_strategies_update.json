@@ -1,7 +1,7 @@
 {
   "action": "WORKER_STRATEGIES_UPDATE",
   "account_id": "FOREX-MT5-12345678",
-  "timestamp": "2026-12-24T00:00:00+00:00",
+  "timestamp": "2026-12-24T00:00:00Z",
   "strategies": [
     "MT5_GOLD_M5_V1"
   ],

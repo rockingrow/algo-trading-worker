@@ -1,7 +1,10 @@
 {
   "action": "ALLOW_SIGNAL",
-  "timestamp": "2026-06-02T08:00:00+00:00",
+  "timestamp": "2026-06-02T08:00:00Z",
+  "strategy": null,
+  "symbol": null,
+  "account_id": "123456",
   "market": "FOREX",
   "gateway": "MT5",
-  "account_id": "123456"
+  "ref_id": null
 }
