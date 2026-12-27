@@ -1,6 +1,6 @@
 # SQLite Schema (`worker_data.sqlite`)
 
-Three tables are created on startup by `db_init()` using WAL journal mode. There are no runtime migrations — the schema is created from scratch (drop the sqlite file to recreate).
+The tables are created on startup by `db_init()` using WAL journal mode. There are no runtime migrations — the schema is created from scratch (drop the sqlite file to recreate).
 
 The `positions` / `position_logs` columns are **gateway-neutral** because the same tables back both markets (FOREX/MT5 and CRYPTO/CEX). `worker/db/repository.py` is the single boundary that maps these physical columns to the application-domain names callers use (and parses the TEXT ref ids ↔ `int`), so the NATS `PositionEvent` contract and consumers are unaffected:
 
@@ -128,6 +128,22 @@ alerts with the signals to check on the broker (`stale_signal_attempts`).
 The default is `EXECUTED` so that a database upgraded in place keeps its
 previous behaviour exactly: before this column, the mere existence of a
 `position_logs` row blocked a replay.
+
+## `pending_exits` — Exits not carried out yet
+
+One row per exit signal whose position is still open. It is written before the exit is tried and deleted once it is settled, so the table is normally empty. The rules are in [Exits that have to wait](signal-execution.md#exits-that-have-to-wait). An existing database gets the table on the next start.
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `id` | INTEGER PK | Auto-increment row ID, and the order the exits run in |
+| `position_id` | INTEGER | `positions.id` of the row the exit belongs to. Not the broker ticket: a late exit must never reach a position opened later |
+| `market_type` | TEXT | `FOREX` / `CRYPTO`; each worker runs only its own |
+| `signal_id` | TEXT | Unique per `market_type`, so a signal delivered twice is kept once |
+| `signal` | TEXT | The signal as JSON |
+| `attempts` | INTEGER | Raised **before** each attempt, so it also counts one the worker died in. Taken back when nothing was sent |
+| `next_attempt_at` | DATETIME | Earliest next attempt; `NULL` = not tried yet |
+| `waiting_reason` | TEXT | Why it waits, set when the operator was told |
+| `created_at` | DATETIME | When the exit arrived |
 
 ## `notifications` — Telegram outbox (store-and-forward)
 

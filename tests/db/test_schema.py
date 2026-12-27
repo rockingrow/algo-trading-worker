@@ -323,3 +323,32 @@ def test_attempt_outcome_retrofit_marks_existing_rows_executed():
     conn.execute("SELECT attempt_outcome FROM position_logs").fetchone()[0]
     == "EXECUTED"
   )
+
+
+def test_an_existing_database_gains_pending_exits_and_keeps_its_rows():
+  conn = _make_db()
+  _insert(conn, ref_source_id="1", strategy="s1", symbol="XAUUSD")
+  conn.execute("DROP TABLE pending_exits")
+  conn.commit()
+
+  _create_tables(conn)  # as db_init() does on every start
+  _create_tables(conn)
+
+  assert {"position_id", "market_type", "signal_id", "attempts"} <= _cols(
+    conn, "pending_exits"
+  )
+  assert conn.execute("SELECT count(*) FROM positions").fetchone()[0] == 1
+
+
+def test_a_pending_exit_is_unique_per_market_and_signal_id():
+  conn = _make_db()
+  insert = (
+    "INSERT INTO pending_exits (position_id, market_type, signal_id, signal) "
+    "VALUES (1, ?, ?, '{}')"
+  )
+  conn.execute(insert, ("FOREX", "a"))
+  conn.execute(insert, ("CRYPTO", "a"))
+  conn.execute(insert, ("FOREX", None))
+  conn.execute(insert, ("FOREX", None))  # no id, nothing to tell them apart by
+  with pytest.raises(sqlite3.IntegrityError):
+    conn.execute(insert, ("FOREX", "a"))

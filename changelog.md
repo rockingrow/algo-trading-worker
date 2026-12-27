@@ -21,6 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The worker reconnects after NATS closed the connection for good.** A network drop was always recovered, but after most other server errors (a revoked or replaced key, too many connections, a payload that is too large) the NATS client never connects again. The worker stayed up, said "Retrying connection..." and received nothing until somebody restarted it. It now builds a new connection, subscribes again and repeats the `WORKER_CONNECTED` handshake. The pause between two attempts grows from 5 to 60 seconds, so a revoked key does not hammer the broker. When there is no stable connection for 5 minutes, the management chat gets one `[Outage]` message. Stopping the worker no longer sends a `[Disconnected] ... Retrying connection...` message.
+
+- **An exit is no longer lost while MT5 is disconnected.** `TP1`, `TP2`, `TP`, `SL`, `R_SL` and `FLAT` were dropped without a trace, and the strategy never sends them again. The exit of a tracked position is now stored in the database before it is tried and runs as soon as the platform is back, also after a restart and however long that takes. It belongs to the position that was open when it arrived: if that one is closed by then, nothing is sent. Exits of one position run in the order they came, and before a new entry. The database gains a table, `pending_exits`, on the next start.
+
+- **A full close the platform refuses is tried again.** A closed market or a switched-off Algo Trading button used to end the exit after one error message. The worker now repeats it, after 15 seconds at first and every 10 minutes at most, until the position is closed, by the worker or by hand. This holds for CRYPTO too, for example when the exchange does not answer. A `TP1` is sent only once, because each one closes another part.
+
+- **An entry that arrives while MT5 is disconnected is recorded.** It is still not executed, but it is now a `REJECTED` position with the reason, reported to the broker on `TRADE`, and the Telegram message names the signal. An `ADMIN FLAT` that could not run says so and asks to be sent again.
+
 - **`uv.lock` records version 1.3.3.** The version was bumped without relocking, so every `uv run` rewrote the lockfile and left the checkout modified.
 
 - **An open MT5 position keeps the magic number it was opened under.** When the broker changes a strategy's number, or gives it to another strategy, the worker uses the new one only after that position is closed, also across a restart. Before, the position could no longer be found, and its TP, SL and FLAT did nothing.

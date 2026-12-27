@@ -13,15 +13,17 @@ The one boundary concern this repository owns is id representation: ``ref_id`` /
 ``ref_source_id`` are stored as TEXT (so any gateway's id format fits) and
 returned as strings; callers cast to their preferred numeric type as needed.
 
-Three repositories live here, one per lifecycle:
-:class:`PositionRepository` (trade state), :class:`NotificationOutboxRepository`
+Four repositories live here, one per lifecycle:
+:class:`PositionRepository` (trade state), :class:`PendingExitRepository` (exits
+not carried out yet), :class:`NotificationOutboxRepository`
 (send-once messages) and :class:`NotificationCycleRepository` (the one message
 per trade that is edited in place as the trade progresses).
 """
 
 import json
 import sqlite3
-from typing import Iterable, Optional
+from contextlib import contextmanager
+from typing import Iterable, Iterator, Optional
 
 from worker.db.connection import connect
 from worker.db.errors import PositionStoreUnavailableError
@@ -715,6 +717,97 @@ class PositionRepository(_SqliteRepository):
       raise PositionStoreUnavailableError(
         f"open positions (strategy={strategy}, symbol={symbol}) unreadable: {e}"
       ) from e
+
+
+class PendingExitRepository(_SqliteRepository):
+  """Exit signals that still have to close (part of) an open position.
+
+  Every method raises :class:`PositionStoreUnavailableError` when the store
+  cannot answer. "No exit is waiting" read off a failed query would leave a
+  position open that its strategy already gave up.
+  """
+
+  @contextmanager
+  def _cursor(self, action: str) -> Iterator[sqlite3.Cursor]:
+    """One committed transaction on the table."""
+    try:
+      with self._connect() as conn:
+        conn.row_factory = sqlite3.Row
+        yield conn.cursor()
+        conn.commit()
+    except sqlite3.Error as exc:
+      logger.error("pending_exits: %s failed: %s", action, exc)
+      raise PositionStoreUnavailableError(f"pending exit: {action}: {exc}") from exc
+
+  def add_pending_exit(
+    self, *, position_id: int, market_type: str, signal_id: Optional[str], signal: str
+  ) -> Optional[int]:
+    """Store *signal* (JSON) and return its row id, or None when that signal is
+    already waiting."""
+    with self._cursor("add") as cursor:
+      cursor.execute(
+        """
+              INSERT INTO pending_exits (position_id, market_type, signal_id, signal)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT (market_type, signal_id) DO NOTHING
+          """,
+        (position_id, market_type, signal_id, signal),
+      )
+      return cursor.lastrowid if cursor.rowcount else None
+
+  def get_pending_exits(self, market_type: str) -> list:
+    """This market's waiting exits in the order they arrived. ``due`` is false
+    while one is pausing between two attempts."""
+    with self._cursor("read") as cursor:
+      cursor.execute(
+        """
+              SELECT *,
+                     next_attempt_at IS NULL OR next_attempt_at <= datetime('now')
+                       AS due
+              FROM pending_exits
+              WHERE market_type = ?
+              ORDER BY id
+          """,
+        (market_type,),
+      )
+      return [dict(row) for row in cursor.fetchall()]
+
+  def begin_exit_attempt(self, exit_id: int, retry_after: int) -> None:
+    """Count an attempt before it is made, and set when the next one may follow."""
+    with self._cursor("begin attempt") as cursor:
+      cursor.execute(
+        """
+              UPDATE pending_exits
+              SET attempts = attempts + 1,
+                  next_attempt_at = datetime('now', ?)
+              WHERE id = ?
+          """,
+        (f"+{int(retry_after)} seconds", exit_id),
+      )
+
+  def postpone_exit(self, exit_id: int, retry_after: int, attempts: int) -> None:
+    """Pause an exit of which nothing was sent. *attempts* is the count to go
+    back to, so that such a run does not use one up."""
+    with self._cursor("postpone") as cursor:
+      cursor.execute(
+        """
+              UPDATE pending_exits
+              SET attempts = ?, next_attempt_at = datetime('now', ?)
+              WHERE id = ?
+          """,
+        (attempts, f"+{int(retry_after)} seconds", exit_id),
+      )
+
+  def set_exit_waiting(self, exit_id: int, reason: str) -> None:
+    """Record why the exit is still waiting, once the operator was told."""
+    with self._cursor("set waiting") as cursor:
+      cursor.execute(
+        "UPDATE pending_exits SET waiting_reason = ? WHERE id = ?", (reason, exit_id)
+      )
+
+  def delete_pending_exit(self, exit_id: int) -> None:
+    with self._cursor("delete") as cursor:
+      cursor.execute("DELETE FROM pending_exits WHERE id = ?", (exit_id,))
 
 
 class NotificationOutboxRepository(_SqliteRepository):

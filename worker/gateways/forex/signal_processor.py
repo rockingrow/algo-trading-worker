@@ -222,8 +222,11 @@ def _ensure_gateway_connected(
   During the weekend-closed window it makes a single attempt rather than none:
   a broker's 24/7 instruments (crypto CFDs such as BTCUSD) keep trading through
   the window, and a signal for one must still reach the terminal the health
-  thread parked. If that attempt fails, the message is dropped. With
-  *weekend_trading* nothing was parked, so it gets the weekday budget.
+  thread parked. With *weekend_trading* nothing was parked, so it gets the
+  weekday budget.
+
+  The notices here are about the connection. What became of the message is told
+  by the caller, which knows it.
   """
   name = gateway.name
   if gateway.is_connected():
@@ -233,11 +236,11 @@ def _ensure_gateway_connected(
       log.info("[%s Process] %s reconnected inside the weekend window.", name, name)
       return True
     log.warning(
-      "[%s Process] %s is closed for the weekend — message not executed.", name, name
+      "[%s Process] %s is closed for the weekend and did not reconnect.", name, name
     )
     notifier.send_message(
       _box(
-        f"{DISCONNECTED} <b>[Market Closed] {name} — signal dropped</b>\n\n"
+        f"{DISCONNECTED} <b>[Market Closed] {name}</b>\n\n"
         f"The broker trade server is offline until the market reopens.{footer}"
       )
     )
@@ -254,9 +257,7 @@ def _ensure_gateway_connected(
     notifier.send_message(_box(f"{CONNECTED} <b>[Connected] {name}</b>{footer}"))
   else:
     notifier.send_message(
-      _box(
-        f"{DISCONNECTED} <b>[Disconnected] {name} reconnect failed — signal dropped</b>{footer}"
-      )
+      _box(f"{DISCONNECTED} <b>[Disconnected] {name} reconnect failed</b>{footer}")
     )
   return reconnected
 
@@ -461,6 +462,9 @@ class ForexSignalProcessor(BaseSignalProcessor):
       log,
       weekend_trading=self._weekend_trading,
     )
+
+  def _is_connected(self) -> bool:
+    return self.gateway.is_connected()
 
   @property
   def _weekend_trading(self) -> bool:

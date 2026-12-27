@@ -66,6 +66,7 @@ worker/
 │   ├── processor.py              # BaseSignalProcessor — lifecycle, dispatch, SIGNAL path (Template Method)
 │   ├── admin_commands.py         # AdminCommandsMixin — ADMIN FLAT / BLOCK_SIGNAL / ALLOW_SIGNAL
 │   ├── system_messages.py        # SystemMessagesMixin — SYSTEM, WORKER_CONNECTED handshake + ACK
+│   ├── pending_exits.py          # PendingExitsMixin — exits kept until they are carried out
 │   ├── trade_notifications.py    # TradeNotificationsMixin — one cycle message per trade
 │   ├── errors.py                 # PositionsUnavailableError (market-neutral)
 │   ├── reconcile_job.py          # BasePositionReconcileJob — shared broker↔DB reconciler (Template Method)
@@ -106,6 +107,7 @@ worker/
 ├── jobs/                # Background polling jobs (daemon threads)
 │   ├── cdc_job.py                # PositionCDC — Change Data Capture to NATS TRADE
 │   ├── mt5_event_job.py          # MT5EventJob — terminal-close detection (FOREX)
+│   ├── pending_exit_job.py       # PendingExitJob — comes back to the exits still waiting
 │   └── notification_job.py       # NotificationJob — outbox dispatcher (Telegram retries)
 ├── schemas/             # Pydantic / dataclass data schemas
 │   ├── admin_schema.py           # AdminActionEnum + AdminMessageSchema + Specific action Schema (NATS ADMIN subject)
@@ -133,7 +135,7 @@ worker/
 ├── logger.py            # Structured logging configuration
 ├── main.py              # Application entry point
 ├── market.py            # Gateway orchestrators (FOREX=process, CRYPTO=thread) + worker entry points + factory
-├── nats_client.py       # NatsClient — single NATS connection lifecycle in a daemon thread
+├── nats_client.py       # NatsClient — keeps one NATS connection alive in a daemon thread, replacing a client closed for good
 ├── process_manager.py   # WorkerProcessManager — generic subprocess supervisor
 ├── worker_runtime.py    # run_worker() — shared child-process bootstrap
 └── settings.py          # Environment & app configuration (grouped nested settings + per-market validation)
@@ -165,6 +167,7 @@ Daemon threads running alongside the NATS message loop:
 | `binance-user-stream` | CRYPTO | push | Websocket user-data stream → exchange-side fills / SL / TP / liquidation |
 | `forex-reconcile` | FOREX | 60 s; paused only while the terminal connection is parked | `ForexReconcileJob` — polls live platform positions; reconciles DB-open rows that match no live ticket/slot on two consecutive scans (missed-close safety net, incl. a TP1 partial that closed the whole position) |
 | `crypto-reconcile` | CRYPTO | 45 s | `CryptoReconcileJob` — polls live positions; reconciles DB-open rows that are exchange-flat on two consecutive scans (missed-fill safety net) and imports exchange-open positions untracked in the DB (manual opens) on two consecutive scans |
+| `pending-exits` | both | 5 s | `PendingExitJob` — runs the exits the platform could not carry out yet |
 | `PositionCDC` | both | 2 s | Publishes `PENDING` position rows to NATS `TRADE` subject |
 | `NotificationJob` | both | 1 s | Drains the `notifications` outbox and dispatches Telegram messages (with exponential-backoff retries) |
 

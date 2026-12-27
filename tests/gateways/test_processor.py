@@ -31,6 +31,12 @@ from worker.schemas.trade_result import TradeFailureEnum
 from worker.settings import MAX_RETRY_TIMEOUT
 
 
+def fake_handler(**parts):
+  """A SignalHandler double that tracks no position, so an exit goes straight to
+  ``handle``. Exits of a tracked position are in test_pending_exits.py."""
+  return SimpleNamespace(**{"tracked_position": lambda sig: None, **parts})
+
+
 class FakePresenter:
   @staticmethod
   def startup(settings_dict, footer):
@@ -63,6 +69,10 @@ class FakePresenter:
     return f"rejected:{reason}"
 
   @staticmethod
+  def exit_notice(signal, title, reason, footer):
+    return f"{title}:{signal.action.value}:{signal.symbol}:{reason}"
+
+  @staticmethod
   def admin_flat_closed(db_pos, result, footer):
     return "admin_flat"
 
@@ -91,6 +101,10 @@ class FakeDb:
     self.rejected = []
     self.open_positions = []
     self.known_signal_ids = set()
+
+  def get_pending_exits(self, market_type):
+    # The queue itself is covered against the real store in test_pending_exits.py.
+    return []
 
   def log_position(self, **kw):
     kw.setdefault("attempt_outcome", AttemptOutcomeEnum.EXECUTED.value)
@@ -206,7 +220,7 @@ class FakeProcessor(BaseSignalProcessor):
       direct_notifier=SimpleNamespace(send_message=lambda m: None),
       cycle_notifier=self.cycle,
     )
-    self.handler = SimpleNamespace(handle=lambda sig: handle_result)
+    self.handler = fake_handler(handle=lambda sig: handle_result)
     self.settings = {}
     self.config = ExecutionConfig(
       volume_decision_enabled=True,
@@ -248,6 +262,9 @@ class FakeProcessor(BaseSignalProcessor):
     pass
 
   def _ensure_connected(self):
+    return self._connected
+
+  def _is_connected(self):
     return self._connected
 
   def _flat_match_key(self, pos):  # pragma: no cover - admin routing overridden below
@@ -444,7 +461,7 @@ def _capturing_handler(proc, result):
   """Replace the handler with one that records the signals it was asked to
   execute, so a test can assert the broker path was (not) reached."""
   seen = []
-  proc.handler = SimpleNamespace(handle=lambda sig: seen.append(sig) or result)
+  proc.handler = fake_handler(handle=lambda sig: seen.append(sig) or result)
   return seen
 
 
@@ -690,7 +707,7 @@ def _quoting_handler(proc, quote, result):
   """Give the processor a handler whose market strategy reports *quote* as the
   live entry price, and record the signals it was asked to execute."""
   seen = []
-  proc.handler = SimpleNamespace(
+  proc.handler = fake_handler(
     handle=lambda sig: seen.append(sig) or result,
     strategy=SimpleNamespace(entry_price=lambda sig: quote),
   )
@@ -764,7 +781,7 @@ def test_entry_allowed_when_quote_is_close_to_the_signal():
 def _risk_checking_handler(proc, check, result=None):
   """A handler whose market answers the risk ceiling with *check*."""
   seen = []
-  proc.handler = SimpleNamespace(
+  proc.handler = fake_handler(
     handle=lambda sig: seen.append(sig) or (result or {"success": True}),
     strategy=SimpleNamespace(
       entry_price=lambda sig: 2000.0, entry_risk_rejection=check
@@ -800,7 +817,7 @@ def test_the_risk_ceiling_is_wired_from_the_setting_to_the_executor(config):
     )
     market = ForexMarket(executor, cfg)
     proc = FakeProcessor({"success": True, "ticket": 1})
-    proc.handler = SimpleNamespace(handle=market.entry, strategy=market)
+    proc.handler = fake_handler(handle=market.entry, strategy=market)
 
     proc._process_message(
       NatsSubjectEnum.SIGNAL, make_signal(SignalActionEnum.LONG).model_dump_json()
@@ -890,7 +907,7 @@ def test_entry_proceeds_when_quote_lookup_raises():
   def _boom(_sig):
     raise RuntimeError("broker unreachable")
 
-  proc.handler = SimpleNamespace(
+  proc.handler = fake_handler(
     handle=lambda sig: {
       "success": True,
       "ticket": 1,
@@ -919,7 +936,7 @@ def test_cheaper_db_guards_run_before_the_quote_lookup():
     quote_calls.append(_sig)
     return 2000.0
 
-  proc.handler = SimpleNamespace(
+  proc.handler = fake_handler(
     handle=lambda sig: {"success": True},
     strategy=SimpleNamespace(entry_price=_quote),
   )
@@ -1159,7 +1176,7 @@ def _handled(proc) -> list[SignalActionEnum]:
     handled.append(signal.action)
     return {"success": True, "ticket": 1, "price": 1.0, "volume": 0.1}
 
-  proc.handler = SimpleNamespace(handle=handle)
+  proc.handler = fake_handler(handle=handle)
   return handled
 
 
@@ -1423,13 +1440,20 @@ def test_malformed_json_signal_is_dropped_without_notification():
   assert proc.notifications == []
 
 
-def test_not_connected_short_circuits():
+def test_an_entry_while_disconnected_is_rejected_by_name():
+  """It used to vanish: no row, no TRADE report, and a notice that named nothing."""
   proc = FakeProcessor({"success": True}, connected=False)
   proc._process_message(
-    NatsSubjectEnum.SIGNAL, make_signal(SignalActionEnum.LONG).model_dump_json()
+    NatsSubjectEnum.SIGNAL,
+    make_signal(SignalActionEnum.LONG, signal_id="sig-1").model_dump_json(),
   )
-  assert proc.db.logged == []
-  assert proc.notifications == []
+  assert proc.db.inserted == []
+  (row,) = proc.db.rejected
+  assert row["signal_id"] == "sig-1" and "not connected" in row["comment"]
+  # FAILED: the broker may send it again while it is still fresh.
+  assert [r["attempt_outcome"] for r in proc.db.logged] == ["FAILED"]
+  (message,) = proc.notifications
+  assert message.startswith("order_rejected:LONG:XAUUSD LONG rejected")
 
 
 def test_malformed_json_ignored():
@@ -1446,7 +1470,7 @@ def _capture_signal_processor():
   result = {"success": True, "ticket": 1, "price": 66000.0, "volume": 0.5}
   proc = FakeProcessor(result)
   seen = []
-  proc.handler = SimpleNamespace(handle=lambda sig: seen.append(sig) or result)
+  proc.handler = fake_handler(handle=lambda sig: seen.append(sig) or result)
   return proc, seen
 
 
@@ -1696,7 +1720,7 @@ def test_retry_signals_handles_batch_of_ten_mixed_signals():
       raise RuntimeError("broker unreachable")
     return {"success": True, "ticket": 1, "price": 2000.0, "volume": 0.1}
 
-  proc.handler = SimpleNamespace(handle=handle)
+  proc.handler = fake_handler(handle=handle)
 
   _replay(proc, signals)
 
@@ -2956,7 +2980,7 @@ def test_a_failed_signal_stays_retryable():
   raw = make_signal(SignalActionEnum.SL, signal_id="sig-2").model_dump_json()
 
   proc._process_message(NatsSubjectEnum.SIGNAL, raw)
-  proc.handler = SimpleNamespace(
+  proc.handler = fake_handler(
     handle=lambda sig: {"success": True, "ticket": 9, "source_ticket": 5}
   )
   proc._process_message(NatsSubjectEnum.SIGNAL, raw)
@@ -3021,7 +3045,7 @@ def test_signal_with_positions_unavailable_is_reported_failed_not_guessed():
   def _raise(signal):
     raise PositionsUnavailableError("terminal offline")
 
-  proc.handler = SimpleNamespace(handle=_raise)
+  proc.handler = fake_handler(handle=_raise)
   proc._process_message(
     NatsSubjectEnum.SIGNAL, make_signal(SignalActionEnum.SL).model_dump_json()
   )
@@ -3100,7 +3124,7 @@ def test_entry_fails_closed_when_the_guards_cannot_read_the_store():
   signal recorded as FAILED so it stays retryable."""
   sent = []
   proc = FakeProcessor({"success": True, "ticket": 555})
-  proc.handler = SimpleNamespace(handle=lambda sig: sent.append(sig))
+  proc.handler = fake_handler(handle=lambda sig: sent.append(sig))
   proc.db.get_open_positions_for_flat = _unreadable
   signal = make_signal(SignalActionEnum.LONG)
 
@@ -3123,7 +3147,7 @@ def test_signal_fails_when_the_handler_cannot_read_the_store():
     raise PositionStoreUnavailableError("database is locked")
 
   proc = FakeProcessor({"success": True})
-  proc.handler = SimpleNamespace(handle=handle)
+  proc.handler = fake_handler(handle=handle)
 
   proc._process_message(
     NatsSubjectEnum.SIGNAL, make_signal(SignalActionEnum.SL).model_dump_json()
@@ -3143,7 +3167,7 @@ def test_the_attempt_is_recorded_before_the_broker_is_called():
   position twice. The row must already exist when the handler runs."""
   seen = []
   proc = FakeProcessor({"success": True, "ticket": 555})
-  proc.handler = SimpleNamespace(
+  proc.handler = fake_handler(
     handle=lambda sig: (
       seen.append([r["attempt_outcome"] for r in proc.db.logged]),
       {"success": True, "ticket": 555},
@@ -3164,7 +3188,7 @@ def test_nothing_is_sent_when_the_attempt_cannot_be_recorded():
   must not go out at all."""
   sent = []
   proc = FakeProcessor({"success": True, "ticket": 555})
-  proc.handler = SimpleNamespace(handle=lambda sig: sent.append(sig))
+  proc.handler = fake_handler(handle=lambda sig: sent.append(sig))
   proc.db.begin_signal_attempt = _unreadable
 
   proc._process_message(
@@ -3213,7 +3237,7 @@ def test_a_signal_is_not_re_executed_after_a_restart():
   # A brand-new processor over the same store is what a restart looks like.
   sent = []
   after_restart = FakeProcessor({"success": True, "ticket": 777}, db=store)
-  after_restart.handler = SimpleNamespace(handle=lambda sig: sent.append(sig))
+  after_restart.handler = fake_handler(handle=lambda sig: sent.append(sig))
   after_restart._process_message(NatsSubjectEnum.SIGNAL, raw)
 
   assert sent == []
@@ -3378,7 +3402,7 @@ def test_an_entry_fails_closed_when_the_dedup_lookup_is_unreadable():
   leaves nothing for them to see."""
   sent = []
   proc = FakeProcessor({"success": True, "ticket": 555})
-  proc.handler = SimpleNamespace(handle=lambda sig: sent.append(sig))
+  proc.handler = fake_handler(handle=lambda sig: sent.append(sig))
   proc.db.signal_exists = _unreadable
 
   proc._process_message(
@@ -3392,3 +3416,31 @@ def test_an_entry_fails_closed_when_the_dedup_lookup_is_unreadable():
   assert proc.db.logged[0]["attempt_outcome"] == AttemptOutcomeEnum.FAILED.value
   assert "Dedup lookup unavailable" in proc.db.logged[0]["comment"]
   assert proc.mgmt_notifications  # the operator is told
+
+
+def test_both_nats_connections_repeat_the_handshake_when_replaced(monkeypatch):
+  """The broker replays what a worker missed only when it announces itself."""
+  built = {}
+
+  def connection(name):
+    def build(**kwargs):
+      built[name] = kwargs
+      return SimpleNamespace(connect=lambda: None)
+
+    return build
+
+  monkeypatch.setattr(processor_module, "NATSSubscriber", connection("subscriber"))
+  monkeypatch.setattr(processor_module, "NATSPublisher", connection("publisher"))
+  proc = FakeProcessor({"success": True})
+  proc.settings = {
+    "nats_url": "nats://x",
+    "nats_user": "w1",
+    "nats_token": SimpleNamespace(get_secret_value=lambda: "key"),
+  }
+  proc.ctx.nats_enqueue = None
+  proc.cycle.bind_footer = lambda footer: None
+  monkeypatch.setattr(proc, "_announce_worker_connected", lambda: None)
+
+  assert proc.connect()
+  assert built["subscriber"]["on_resubscribed"] is proc._announce_worker_connected
+  assert built["publisher"]["on_reconnect"] is proc._announce_worker_connected

@@ -14,6 +14,7 @@ from worker.db import db_init
 from worker.db.repository import (
   NotificationCycleRepository,
   NotificationOutboxRepository,
+  PendingExitRepository,
   PositionRepository,
 )
 from worker.logger import get_logger
@@ -28,17 +29,20 @@ logger = get_logger("worker.services.db_service")
 
 
 class DBService:
-  """SQLite facade for positions, position logs, the outbox and signal cycles."""
+  """SQLite facade for positions, position logs, pending exits, the outbox and
+  signal cycles."""
 
   def __init__(
     self,
     positions: Optional[PositionRepository] = None,
     notifications: Optional[NotificationOutboxRepository] = None,
     cycles: Optional[NotificationCycleRepository] = None,
+    pending_exits: Optional[PendingExitRepository] = None,
   ) -> None:
     self.positions = positions or PositionRepository()
     self.notifications = notifications or NotificationOutboxRepository()
     self.cycles = cycles or NotificationCycleRepository()
+    self.pending_exits = pending_exits or PendingExitRepository()
 
   def initialize(self):
     db_init()
@@ -107,6 +111,26 @@ class DBService:
 
   def signal_exists(self, signal_id: str, *, include_unsettled: bool = True) -> bool:
     return self.positions.signal_exists(signal_id, include_unsettled=include_unsettled)
+
+  # ── Pending-exit delegation ──────────────────────────────────────────── #
+
+  def add_pending_exit(self, **kwargs) -> Optional[int]:
+    return self.pending_exits.add_pending_exit(**kwargs)
+
+  def get_pending_exits(self, market_type: str) -> list:
+    return self.pending_exits.get_pending_exits(market_type)
+
+  def begin_exit_attempt(self, exit_id: int, retry_after: int) -> None:
+    return self.pending_exits.begin_exit_attempt(exit_id, retry_after)
+
+  def postpone_exit(self, exit_id: int, retry_after: int, attempts: int) -> None:
+    return self.pending_exits.postpone_exit(exit_id, retry_after, attempts)
+
+  def set_exit_waiting(self, exit_id: int, reason: str) -> None:
+    return self.pending_exits.set_exit_waiting(exit_id, reason)
+
+  def delete_pending_exit(self, exit_id: int) -> None:
+    return self.pending_exits.delete_pending_exit(exit_id)
 
   # ── Notification outbox delegation ───────────────────────────────────── #
 

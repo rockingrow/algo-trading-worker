@@ -133,6 +133,10 @@ Idempotency doesn't depend on the generated id: the reconciler only ever imports
 
 `manual_handler` is an optional constructor argument on `CryptoReconcileJob` — leaving it unset keeps the job close-only (its original behaviour before manual-position import existed); `CryptoSignalProcessor` wires `_on_manual_position` in when it starts the job.
 
+## PendingExitJob — Exits not carried out yet (`worker/jobs/pending_exit_job.py`)
+
+Every 5 seconds it looks into `pending_exits` and runs what is due, under the pipeline lock (`PendingExitsMixin._replay_pending_exits`). It polls because the platform can come back through the health thread, the listener or a restart. With nothing waiting, a poll is one SQLite read. Like the other jobs it starts after the broker accepted the worker, since an MT5 worker needs its magic numbers to find a position. See [Exits that have to wait](signal-execution.md#exits-that-have-to-wait).
+
 ## PositionCDC — NATS Trade Publisher (`worker/jobs/cdc_job.py`)
 
 `PositionCDC` implements Change Data Capture on the local SQLite `positions` table. It polls every 2 seconds for rows whose `sync_status` is `PENDING` (set automatically on insert or update), serialises them as `PositionEvent` messages, and publishes them to the NATS `TRADE` subject, oldest row first.
