@@ -6,6 +6,7 @@ client has to meet a server that misbehaves the way the real one does.
 """
 
 import asyncio
+import logging
 import threading
 import time
 
@@ -36,6 +37,7 @@ class FakeNatsServer:
 
   def __init__(self, refuse=lambda number: False):
     self.refuse = refuse
+    self.refusal = "Authorization Violation"
     self.connects: list[float] = []
     self.subjects: list[list[str]] = []
     self.published: list[str] = []
@@ -72,7 +74,7 @@ class FakeNatsServer:
       while line := await reader.readline():
         if line.startswith(b"PING"):
           if self.refuse(number):
-            writer.write(b"-ERR 'Authorization Violation'\r\n")
+            writer.write(f"-ERR '{self.refusal}'\r\n".encode())
             await writer.drain()
             writer.close()
             return
@@ -364,6 +366,59 @@ def test_a_short_outage_raises_no_alarm(closing):
   server.fail(FATAL[0])
   assert wait_for(lambda: len(server.subjects) == 2 and len(server.subjects[1]) == 2)
   assert _outages(told) == 0
+
+
+@pytest.mark.parametrize("connection_class", [NATSSubscriber, NATSPublisher])
+def test_a_long_outage_reports_an_error_once(
+  closing, monkeypatch, caplog, connection_class
+):
+  """ERROR goes to Telegram, and the attempts go on for as long as it lasts."""
+  # Lets every repeat through, as a minute between two attempts would.
+  monkeypatch.setattr(
+    "worker.services.nats_service.settings.telegram.log_dedup_window", 0
+  )
+  caplog.set_level(logging.WARNING, logger="worker.nats_service")
+  away = threading.Event()
+  server = FakeNatsServer(refuse=lambda number: away.is_set())
+  server.refusal = "Server Is Starting"
+  connection = connection_class(server.url, "w1", "key")
+  closing.extend([server, connection])
+  connection.connect()
+  assert wait_for(lambda: connection._client.is_connected)
+
+  def levels() -> list[int]:
+    return [
+      r.levelno
+      for r in caplog.records
+      if "server is starting" in r.getMessage().lower()
+    ]
+
+  for _ in range(2):
+    caplog.clear()
+    away.set()
+    server.drop()
+    assert wait_for(lambda: len(levels()) >= 3)
+    assert levels()[0] == logging.ERROR
+    assert set(levels()[1:]) == {logging.WARNING}
+    away.clear()
+    assert wait_for(
+      lambda: (
+        connection._client.is_connected and not connection._outage_errors._reported
+      )
+    )
+
+
+def test_an_error_on_a_live_connection_is_always_an_error(closing, monkeypatch, caplog):
+  monkeypatch.setattr(
+    "worker.services.nats_service.settings.telegram.log_dedup_window", 0
+  )
+  subscriber = _subscriber(closing, FakeNatsServer())
+  assert subscriber.wait_subscribed(5)
+  for _ in range(2):
+    asyncio.run(subscriber._on_error(ValueError("slow consumer")))
+  assert [r.levelno for r in caplog.records if "slow consumer" in r.getMessage()] == [
+    logging.ERROR
+  ] * 2
 
 
 # ── A deliberate shutdown ─────────────────────────────────────────────────── #

@@ -36,6 +36,8 @@ nats-py reconnects by itself after a network drop and keeps the subscriptions. A
 2. `NATSSubscriber` subscribes again on the new client, and only then repeats the handshake, because what was sent in between is lost and the broker replays it only to a worker that announces itself. `NATSPublisher` announces too when its own client was replaced; the handshake is single-flight, so both at once do no harm.
 3. Without a stable connection for 5 minutes (`OUTAGE_ALARM_AFTER`) the management chat gets one `[Outage]` message, whatever the cause and also when the worker never got through at all. The next one needs a connection that lasted in between.
 
+While the connection is away, each distinct error is logged at `ERROR` once, which is what Telegram gets with `TELEGRAM_LOG_ERRORS_ENABLED`, and at `WARNING` for the attempts after it.
+
 A shutdown ends all of this at once, whichever step it is at, and sends no `[Disconnected]` message.
 
 ### WORKER_CONNECTED Payload (worker → broker, request)

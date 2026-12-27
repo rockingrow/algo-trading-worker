@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import queue
 import threading
 import time
@@ -42,6 +43,30 @@ class _CallbackDedup:
         return True
       self._recent[key] = now
       return False
+
+
+class _OutageErrors:
+  """Gives an error that repeats during one outage the ERROR level only once.
+
+  ERROR records go to Telegram, and nats-py reports the same error for every
+  failed attempt, for as long as the server is away. The ``[Outage]`` message is
+  what tells the operator that it lasts."""
+
+  def __init__(self) -> None:
+    self._reported: set[str] = set()
+
+  def level(self, error: Exception, connected: bool) -> int:
+    if connected:
+      return logging.ERROR
+    key = repr(error)
+    if key in self._reported:
+      return logging.WARNING
+    self._reported.add(key)
+    return logging.ERROR
+
+  def clear(self) -> None:
+    """The connection is back: whatever comes next is a new outage."""
+    self._reported.clear()
 
 
 def _connection_name(account_id: Optional[str]) -> Optional[str]:
@@ -107,6 +132,7 @@ class NATSSubscriber:
     self._login_refused = False
     self._footer = get_footer(account_footer_fn)
     self._dedup = _CallbackDedup()
+    self._outage_errors = _OutageErrors()
     self._client = NatsClient(
       url=url,
       token=token,
@@ -130,7 +156,8 @@ class NATSSubscriber:
       return
     if self._dedup.is_duplicate(f"error:{e!r}"):
       return
-    logger.error("NATS error: %r", e)
+    level = self._outage_errors.level(e, self._client.is_connected)
+    logger.log(level, "NATS error: %r", e)
 
   def _report_refused_login(self) -> None:
     """Say what a refused login means: retrying cannot fix it, a person can."""
@@ -160,6 +187,7 @@ class NATSSubscriber:
 
   async def _on_reconnect(self) -> None:
     self._login_refused = False
+    self._outage_errors.clear()
     logger.info("NATS reconnected to %s", self.url)
     self._notify(
       f"<pre>{BROKER} [Connected] NATS Worker to Broker\nEndpoint: {self.url}{self._footer}</pre>"
@@ -183,6 +211,7 @@ class NATSSubscriber:
   def connect(self) -> None:
     async def body(nc, stop_event) -> None:
       self._login_refused = False
+      self._outage_errors.clear()
       self._notify(
         f"<pre>{BROKER} [Connected] NATS Worker to Broker\nEndpoint: {self.url}\nWorker: {self.user}{self._footer}</pre>"
       )
@@ -267,6 +296,7 @@ class NATSPublisher:
     self._login_refused = False
     self._send_queue: queue.Queue[tuple[str, bytes]] = queue.Queue()
     self._dedup = _CallbackDedup()
+    self._outage_errors = _OutageErrors()
     self._client = NatsClient(
       url=url,
       token=token,
@@ -284,9 +314,10 @@ class NATSPublisher:
         self._login_refused = True
         logger.error("NATS publisher: the broker refused worker '%s'.", self.user)
       return
-    if self._dedup.is_duplicate(f"error:{e!s}"):
+    if self._dedup.is_duplicate(f"error:{e!r}"):
       return
-    logger.error("NATS publisher error: %r", e)
+    level = self._outage_errors.level(e, self._client.is_connected)
+    logger.log(level, "NATS publisher error: %r", e)
 
   async def _on_disconnect(self) -> None:
     if self._client.stopping or self._dedup.is_duplicate("disconnect"):
@@ -302,6 +333,7 @@ class NATSPublisher:
     )
 
   async def _on_reconnect(self) -> None:
+    self._outage_errors.clear()
     logger.info("NATS publisher reconnected to %s", self.url)
     self._announce()
 
@@ -317,6 +349,7 @@ class NATSPublisher:
     async def body(nc, stop_event) -> None:
       logger.info("NATS publisher connected to %s", self.url)
       self._login_refused = False
+      self._outage_errors.clear()
       if self._had_client:
         self._announce()
       self._had_client = True

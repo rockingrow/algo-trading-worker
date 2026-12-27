@@ -232,6 +232,11 @@ class NatsClient:
     logger.info("NatsClient thread '%s' started.", thread_name)
 
   @property
+  def is_connected(self) -> bool:
+    nc = self.nc
+    return nc is not None and nc.is_connected
+
+  @property
   def stopping(self) -> bool:
     """True once :meth:`stop` was called. nats-py runs ``disconnected_cb`` for
     our own close too, which is not news to anybody."""
