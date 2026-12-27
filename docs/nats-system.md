@@ -28,6 +28,16 @@ The handshake is **single-flight**. Every publisher reconnect re-announces on a 
 
 Any other reply action is logged as unexpected and ignored — `WORKER_CONNECTED_ACK` and `WORKER_CONNECTED_ERROR` are the only two this worker has a contract for on the reply inbox. In particular a standalone `CRYPTO_LEVERAGE_INIT` is **not** accepted as a reply: on connect it belongs in the ACK's section, and at runtime it belongs on this worker's `SYSTEM` subject.
 
+### When the connection is closed for good
+
+nats-py reconnects by itself after a network drop and keeps the subscriptions. Any other `-ERR` from the server, except an expired login or a permission error, closes its client for good: a revoked key (`Authorization Violation`), `Maximum Connections Exceeded`, `Maximum Payload Violation`. `NatsClient` (`worker/nats_client.py`) watches for that and replaces the client:
+
+1. It waits 5 seconds, then 10, 20, 40 and 60, and starts over once a connection has lasted 60 seconds. While the login itself is refused, nats-py asks again every 5 seconds.
+2. `NATSSubscriber` subscribes again on the new client, and only then repeats the handshake, because what was sent in between is lost and the broker replays it only to a worker that announces itself. `NATSPublisher` announces too when its own client was replaced; the handshake is single-flight, so both at once do no harm.
+3. Without a stable connection for 5 minutes (`OUTAGE_ALARM_AFTER`) the management chat gets one `[Outage]` message, whatever the cause and also when the worker never got through at all. The next one needs a connection that lasted in between.
+
+A shutdown ends all of this at once, whichever step it is at, and sends no `[Disconnected]` message.
+
 ### WORKER_CONNECTED Payload (worker → broker, request)
 
 ```json

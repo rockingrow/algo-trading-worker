@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The worker reconnects after NATS closed the connection for good.** A network drop was always recovered, but after most other server errors (a revoked or replaced key, too many connections, a payload that is too large) the NATS client never connects again. The worker stayed up, said "Retrying connection..." and received nothing until somebody restarted it. It now builds a new connection, subscribes again and repeats the `WORKER_CONNECTED` handshake. The pause between two attempts grows from 5 to 60 seconds, so a revoked key does not hammer the broker. When there is no stable connection for 5 minutes, the management chat gets one `[Outage]` message. Stopping the worker no longer sends a `[Disconnected] ... Retrying connection...` message.
+
 - **`uv.lock` records version 1.3.3.** The version was bumped without relocking, so every `uv run` rewrote the lockfile and left the checkout modified.
 
 - **An open MT5 position keeps the magic number it was opened under.** When the broker changes a strategy's number, or gives it to another strategy, the worker uses the new one only after that position is closed, also across a restart. Before, the position could no longer be found, and its TP, SL and FLAT did nothing.

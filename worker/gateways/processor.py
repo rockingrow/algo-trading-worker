@@ -187,6 +187,8 @@ class BaseSignalProcessor(
       account_id=self.settings.get("account_id"),
       account_footer_fn=self._account_footer,
       enqueue_fn=self.ctx.nats_enqueue,
+      # A replaced client missed whatever was sent meanwhile: ask for the replay.
+      on_resubscribed=self._announce_worker_connected,
     )
     self.subscriber.connect()
 

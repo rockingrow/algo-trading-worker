@@ -3392,3 +3392,31 @@ def test_an_entry_fails_closed_when_the_dedup_lookup_is_unreadable():
   assert proc.db.logged[0]["attempt_outcome"] == AttemptOutcomeEnum.FAILED.value
   assert "Dedup lookup unavailable" in proc.db.logged[0]["comment"]
   assert proc.mgmt_notifications  # the operator is told
+
+
+def test_both_nats_connections_repeat_the_handshake_when_replaced(monkeypatch):
+  """The broker replays what a worker missed only when it announces itself."""
+  built = {}
+
+  def connection(name):
+    def build(**kwargs):
+      built[name] = kwargs
+      return SimpleNamespace(connect=lambda: None)
+
+    return build
+
+  monkeypatch.setattr(processor_module, "NATSSubscriber", connection("subscriber"))
+  monkeypatch.setattr(processor_module, "NATSPublisher", connection("publisher"))
+  proc = FakeProcessor({"success": True})
+  proc.settings = {
+    "nats_url": "nats://x",
+    "nats_user": "w1",
+    "nats_token": SimpleNamespace(get_secret_value=lambda: "key"),
+  }
+  proc.ctx.nats_enqueue = None
+  proc.cycle.bind_footer = lambda footer: None
+  monkeypatch.setattr(proc, "_announce_worker_connected", lambda: None)
+
+  assert proc.connect()
+  assert built["subscriber"]["on_resubscribed"] is proc._announce_worker_connected
+  assert built["publisher"]["on_reconnect"] is proc._announce_worker_connected

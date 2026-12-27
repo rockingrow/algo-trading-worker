@@ -133,7 +133,7 @@ worker/
 ├── logger.py            # Structured logging configuration
 ├── main.py              # Application entry point
 ├── market.py            # Gateway orchestrators (FOREX=process, CRYPTO=thread) + worker entry points + factory
-├── nats_client.py       # NatsClient — single NATS connection lifecycle in a daemon thread
+├── nats_client.py       # NatsClient — keeps one NATS connection alive in a daemon thread, replacing a client closed for good
 ├── process_manager.py   # WorkerProcessManager — generic subprocess supervisor
 ├── worker_runtime.py    # run_worker() — shared child-process bootstrap
 └── settings.py          # Environment & app configuration (grouped nested settings + per-market validation)
