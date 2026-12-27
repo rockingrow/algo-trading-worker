@@ -20,6 +20,17 @@ configured on the worker (e.g. `123456` — `MT5_LOGIN` for FOREX,
 `<login>` is the worker's `NATS_USER`. It is part of every subject except the
 `ADMIN` broadcast, and the NATS server lets a worker use no other worker's.
 
+**These files are shared, byte for byte**, with
+`algo-trading-broker/examples/nats/`. Each one is written exactly as its sender's
+model sends it, `null` fields included. Change one here and copy it there;
+`tests/schemas/test_message_contracts.py` checks this side, and compares the
+copies when it is told where the broker is:
+
+```bash
+ALGO_TRADING_BROKER_DIR=../algo-trading-broker \
+  uv run pytest tests/schemas/test_message_contracts.py -q
+```
+
 ---
 
 # Broker → Worker
@@ -152,7 +163,7 @@ Config reaches the worker on **two** paths, and which one applies is decided by
 
 | Action | Sent | Meaning | Example |
 | ------ | ---- | ------- | ------- |
-| `WORKER_CONNECTED_ACK` | reply inbox | Handshake accepted, carrying all of this worker's connect-time config (see the sections below). Every section is optional — an ACK with none of them means "nothing to push" | [`system.worker_connected_ack.json`](system.worker_connected_ack.json) |
+| `WORKER_CONNECTED_ACK` | reply inbox | Handshake accepted, carrying all of this worker's connect-time config (see the sections below). Every section is optional — an ACK with none of them means "nothing to push" | [`system.worker_connected_ack.json`](system.worker_connected_ack.json) (FOREX), [`system.worker_connected_ack.crypto.json`](system.worker_connected_ack.crypto.json) (CRYPTO) |
 | `WORKER_CONNECTED_ERROR` | reply inbox | Handshake received but the broker could not build the initial config (carries `reason`) | [`system.worker_connected_error.json`](system.worker_connected_error.json) |
 | `CRYPTO_LEVERAGE_INIT` | `WORKER.<login>.SYSTEM` | Re-run the leverage-init pass on a **connected** crypto worker after an admin changes the account's leverage settings. Same `{symbols, default_leverage}` payload as the ACK section, flattened into the envelope | [`system.crypto_leverage_init.json`](system.crypto_leverage_init.json) |
 | `WORKER_SETTINGS_UPDATE` | `WORKER.<login>.SYSTEM` | Apply the account's settings on a **connected** worker after its owner changed one from the Telegram bot, or an admin changed a broker-wide default. Carries the same `settings` block as the ACK section, nested the same way, and the worker applies it through the same code path — so a value cannot mean one thing live and another on the next reconnect | [`system.worker_settings_update.json`](system.worker_settings_update.json) |
@@ -207,6 +218,12 @@ event of one trade. Delivery is at-least-once (publish-then-mark), so the
 broker upserts idempotently by the composite key
 `(market, gateway, account_id, ticket)`.
 
+What the events carry is worth knowing before reading them: `volume` is always the
+entry's, also after a partial close. `sl` / `tp1` / `tp2` / `tp`, `risk_percent` and
+`signal_id` come from the last signal that acted on the position, so they are `null`
+or the close's own once a close signal arrived, and still the entry's after a close
+by the platform or an `ADMIN` `FLAT`. Times are UTC, written without an offset.
+
 `status` is `PositionStatusEnum`. A `REJECTED` event is a `CREATED` position a
 worker-side policy (e.g. `MAX_OPEN_ORDERS`) blocked before it reached the
 gateway — it never opened, and the reason rides in `comment`.
@@ -214,7 +231,7 @@ gateway — it never opened, and the reason rides in `comment`.
 | `event` | `status` | Meaning | Example |
 | ------- | -------- | ------- | ------- |
 | `CREATED` | `OPENED` | New position opened on the gateway | [`trade.created.opened.json`](trade.created.opened.json) |
-| `CREATED` | `REJECTED` | Entry blocked by a worker-side policy; never sent to the gateway (reason in `comment`) | [`trade.created.rejected.json`](trade.created.rejected.json) |
+| `CREATED` | `REJECTED` | Entry blocked by a worker-side policy; never sent to the gateway (reason in `comment`) | [`trade.created.rejected.json`](trade.created.rejected.json), [`trade.created.rejected.open_position.json`](trade.created.rejected.open_position.json) |
 | `UPDATED` | `TP1` | First partial-close target hit | [`trade.updated.tp1.json`](trade.updated.tp1.json) |
 | `UPDATED` | `TP2` | Second (final) close target hit — by a `TP2` signal or by a platform take-profit fill on a split entry | [`trade.updated.tp2.json`](trade.updated.tp2.json) |
 | `UPDATED` | `TP` | The one target of a single-target trade hit — by a `TP` signal or by a platform take-profit fill on an entry that carried `tp`; the event carries `tp` | [`trade.updated.tp.json`](trade.updated.tp.json) |

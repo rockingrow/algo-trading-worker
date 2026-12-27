@@ -1,7 +1,7 @@
 {
   "action": "WORKER_SETTINGS_UPDATE",
-  "account_id": "FOREX-MT5-1234567",
-  "timestamp": "2026-06-30T00:05:00+00:00",
+  "account_id": "FOREX-MT5-12345678",
+  "timestamp": "2026-06-30T00:05:00Z",
   "settings": {
     "signal_blocked": false,
     "max_open_orders": 3

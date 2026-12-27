@@ -1,12 +1,22 @@
 {
-  "strategy": "MT5_GOLD_STOCH_RSI_M15_V1",
-  "signal_id": "0d9e2f61-7c4b-4e8a-a1f3-6b2c9d8e7f50",
+  "signal_id": "sig_123456790_tp",
   "signal_uxid": "A73D19C4E08B5F21",
-  "timestamp": "2026-04-11T15:45:00Z",
+  "timestamp": "2026-04-18T23:10:00Z",
+  "strategy": "MT5_GOLD_STOCH_RSI_M15_V1",
   "action": "TP",
   "symbol": "XAUUSD",
-  "price": 4866.20,
-  "quantity": 6.0000,
+  "price": 2390.0,
+  "quantity": 0.1,
+  "sl": null,
+  "tp1": null,
+  "tp2": null,
+  "tp": null,
+  "tp1_percent": null,
+  "move_sl_to_be": null,
   "is_running": false,
-  "risk_percent": 3.0
+  "risk_percent": 1.0,
+  "use_equity_sizing": null,
+  "is_scale_position": null,
+  "scale_strategy": null,
+  "scaling": null
 }
