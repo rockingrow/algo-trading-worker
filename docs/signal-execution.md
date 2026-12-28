@@ -11,6 +11,33 @@ Every incoming signal is parsed into a `SignalSchema` and passed to `SignalHandl
 | **3 — Full Exit** | `TP2` / `TP` / `SL` / `R_SL` | Close ALL open volume using the **actual live `position.volume`** — signal `quantity` is intentionally ignored. `TP` is the one exit of a single-target trade and is handled exactly as `TP2` |
 | **4 — Flat** | `FLAT` | Close all `OPENED`/`TP1` positions for the strategy+symbol at market price, marks status `FLATTED`. Under `FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL` the close is narrowed to the one ticket the payload's `signal_uxid` tracks, so the strategy's sibling signals on that symbol keep running — and a `FLAT` whose uxid resolves to no tracked row closes **nothing** rather than falling back to the symbol-wide close, which would flatten those siblings to clean up one position that is already gone. The DB row is synced to `FLATTED` without a close **only** when the broker reports nothing to close (`TradeFailureEnum.NO_POSITION`). A close the broker refuses, or one that leaves a ticket open, leaves the row open, because the position is still live |
 
+### Entry Risk — broker, `.env` or the signal
+
+How much an entry risks is decided once, in `worker/gateways/risk_level.py`, before the entry guards. Highest priority first:
+
+| Priority | Source | In effect when |
+| --- | --- | --- |
+| 1 | The broker's `risk_level` (`/risk` in the Telegram bot) | it is 1–5; `0` is "default" |
+| 2 | `RISK_PERCENTAGE` (.env) | `USE_CUSTOM_RISK_PERCENTAGE=true` |
+| 3 | The signal: the book's own default | neither of the above |
+
+An entry may carry the same trade at other risks in `risk_levels`, keyed `"1"` to `"5"`, where level N risks N percent:
+
+```json
+"risk_percent": 4.0, "sl": 2329.5, "tp": 2345.0, "quantity": 8.0,
+"risk_levels": {
+  "1": { "price": 2334.5, "sl": 2332.0, "tp": 2339.75, "quantity": 4.0, "risk_percent": 1.0 }
+}
+```
+
+- **A whole percent from 1 to 5** replaces price, SL, TP and quantity with that level's. Guards, sizing, the stored position, the `TRADE` event and the messages all see those values.
+- **Any other percent (2.5), or a level the signal does not have**, keeps the book's SL and TP and changes the size alone. When a level was asked for, the entry message says it was missing.
+- **When the entry is sized from the payload's quantity** (below) and the level is missing, the broker's choice rescales that quantity by `percent / risk_percent`. `RISK_PERCENTAGE` does not do so for a signal without `risk_levels`; the message then says that it was not applied.
+- **A level that is malformed**, has another set of targets than the entry, or a stop or target on the wrong side, counts as missing. It never refuses the signal.
+- Exits are not affected, and an open position keeps the levels it was opened with.
+- The broker's minimum lot is still a floor: on a small account the money at risk can exceed the level. `FOREX_MAX_RISK_RATIO` rejects such entries.
+- **A level wider than the book's own bracket outlives it.** The producer closes the cycle when its own bracket is hit and sends no further exit, so from then on such a position has only its resting SL and TP.
+
 ### Entry Sizing Mode — `USE_ACCOUNT_EQUITY` vs `position.use_equity_sizing`
 
 An entry is sized in one of two ways: **equity sizing** (the worker computes the volume itself from risk % / SL against the account's *real* equity, and the payload's `quantity` is ignored) or **payload quantity** (the volume is `signal.quantity` as sent).
@@ -122,9 +149,11 @@ Two ids travel on every signal and they answer different questions:
 Strategy: MT5_GOLD_M5_V1            │ (🟩 LONG / 🟥 SHORT, as in the broker's
 Signal: 9f2c4b7e18a3d605            │ message), which strategy and cycle, at
 Price: 2340.15 | Volume: 0.5 lot ⚙️ │ what price/size, with which levels, and
-SL: 2330 | TP1: 2350 | TP2: 2360    │ what the trade has booked so far
-Risk: 3% ⚙️ | Ticket: 778899        │ (summed over every close — omitted while
-Realized: +154.65 📈                ┘ nothing has closed yet).
+SL: 2330 | TP1: 2350 | TP2: 2360    │ its risk and who set it, and what the
+Risk: 3%, set by: Worker .env       │ trade has booked so far (summed over
+Book default: 4%                    │ every close — omitted while nothing
+Ticket: 778899                      │ has closed yet).
+Realized: +154.65 📈                ┘
 ----------------------------------
 📡 Actions                         ┐
 ----------------------------------  │ Box 2 — the timeline, one entry per

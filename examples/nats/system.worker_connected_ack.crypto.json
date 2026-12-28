@@ -11,7 +11,8 @@
   "retry_signals": [],
   "settings": {
     "signal_blocked": true,
-    "max_open_orders": 3
+    "max_open_orders": 3,
+    "risk_level": 0
   },
   "crypto_leverage_init": {
     "symbols": [

@@ -52,6 +52,7 @@ from worker.gateways.config import ExecutionConfig
 from worker.gateways.errors import PositionsUnavailableError
 from worker.gateways.market_strategy import MarketStrategyFactory
 from worker.gateways.pending_exits import NOT_CONNECTED, PendingExitsMixin
+from worker.gateways.risk_level import apply_risk
 from worker.gateways.signal_handler import SignalHandler
 from worker.gateways.system_messages import SystemMessagesMixin
 from worker.gateways.trade_notifications import (
@@ -231,9 +232,14 @@ class BaseSignalProcessor(
     self._disconnect_broker()
 
   def send_startup_notification(self) -> None:
-    self.ctx.direct_notifier.send_message(
-      self.presenter.startup(self.settings, self._footer)
-    )
+    # What the broker decided is not in the settings dict, or not under a name
+    # of its own.
+    shown = {
+      **self.settings,
+      "signals_blocked": self._signals_blocked,
+      "strategies": self._strategies_shown,
+    }
+    self.ctx.direct_notifier.send_message(self.presenter.startup(shown, self._footer))
 
   def send_shutdown_notification(self) -> None:
     self.ctx.direct_notifier.send_message(self.presenter.shutdown(self._footer))
@@ -396,6 +402,9 @@ class BaseSignalProcessor(
       self._process_exit(signal, connected)
       return
 
+    # Before the guards, so that they judge the levels the order will carry.
+    signal = apply_risk(signal, self.config, self.settings.get("risk_level"))
+
     if not connected():
       # Not kept, unlike an exit: later it would fill at a price nobody asked for.
       self._reject_signal(
@@ -444,13 +453,12 @@ class BaseSignalProcessor(
         msg = self.presenter.position_unprotected_closed(signal, result, footer)
         outcome = CycleOutcomeEnum.UNPROTECTED_CLOSED
       else:
-        risk_info = self._resolve_risk_info(signal)
         msg = self.presenter.order_filled(
           signal,
           result,
           result.get("source_ticket") or result.get("ticket"),
           footer,
-          risk_info=risk_info,
+          risk_info=signal.risk_choice,
           settings_dict=self.settings,
         )
         outcome = CycleOutcomeEnum.FILLED
@@ -1075,24 +1083,6 @@ class BaseSignalProcessor(
   @staticmethod
   def _market_type_value(mt) -> str:
     return mt.value if isinstance(mt, MarketTypeEnum) else str(mt or "")
-
-  def _resolve_risk_info(self, signal: SignalSchema):
-    """Return ``(risk_percent, is_custom)`` for entry signals the worker sizes
-    itself (see ``ExecutionConfig.uses_payload_quantity``), else None.
-
-    ``is_custom`` is True when USE_CUSTOM_RISK_PERCENTAGE overrides the signal's
-    own risk_percent (so the gear icon is shown in notifications).
-    """
-    if signal.action.value not in (
-      "LONG",
-      "SHORT",
-    ) or self.config.uses_payload_quantity(getattr(signal, "use_equity_sizing", None)):
-      return None
-    if self.config.use_custom_risk_percentage:
-      return (self.config.risk_percentage, True)
-    use_signal_risk = signal.risk_percent is not None and signal.risk_percent > 0
-    risk = signal.risk_percent if use_signal_risk else self.config.risk_percentage
-    return (risk, False)
 
   def _current_footer(self) -> str:
     """Account footer for notifications, cached for ``_FOOTER_TTL`` seconds so a

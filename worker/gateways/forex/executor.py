@@ -404,8 +404,8 @@ class ForexExecutor:
 
   def _resolve_risk_percent(self, signal: SignalSchema) -> Tuple[float, str]:
     """Risk percentage for *signal* before scale-in, and where it came from."""
-    if self._config.use_custom_risk_percentage:
-      return self._config.risk_percentage, "config(custom)"
+    # The broker's or .env's own choice is already in signal.risk_percent, see
+    # worker.gateways.risk_level.
     # A missing OR non-positive signal risk (upstream sends 0.0 when it has no
     # opinion) means "unspecified": fall back to the configured RISK_PERCENTAGE.
     # A literal 0% would otherwise zero risk_cash and floor every entry to the

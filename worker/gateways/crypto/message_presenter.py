@@ -40,20 +40,19 @@ class CryptoMessagePresenter(BaseMessagePresenter):
   @staticmethod
   def startup(settings_dict: dict, footer: str) -> str:
     s = settings_dict
-    exchange = s.get("crypto_exchange")
-    exchange_display = getattr(exchange, "value", exchange)
-    cfg = (
-      f"EXCHANGE: <b>{exchange_display}</b>\n"
+    line = CryptoMessagePresenter._setting_line
+    market_lines = (
+      f"{line('EXCHANGE', s.get('crypto_exchange'))}"
       f"TESTNET: <b>{s.get('crypto_testnet', False)}</b>\n"
       f"POSITION MODE: <b>{'HEDGE' if s.get('crypto_hedge_mode', True) else 'ONE-WAY'}</b>\n"
-      f"{CryptoMessagePresenter._volume_decision_line(s)}"
-      f"CAPITAL: <b>{s.get('capital')} {s.get('capital_currency', '')}</b>\n"
-      f"{CryptoMessagePresenter._risk_percentage_line(s)}"
-      f"{CryptoMessagePresenter._use_account_equity_line(s)}"
-      f"{CryptoMessagePresenter._tp1_percent_line(s)}"
-      f"{CryptoMessagePresenter._tp1_be_line(s)}"
-      f"{CryptoMessagePresenter._max_open_orders_line(s)}"
+      f"{line('CRYPTO_QUOTE_ASSET', s.get('crypto_quote_asset'))}"
+      f"{line('CRYPTO_ALLOW_MULTI_STRATEGY_PER_SYMBOL', bool(s.get('crypto_allow_multi_strategy_per_symbol')))}"
+      f"{line('USE_CUSTOM_LEVERAGE', bool(s.get('use_custom_leverage')))}"
+      f"{line('MAX_LEVERAGE_CAP', s.get('max_leverage_cap'))}"
+      f"{line('MIN_LEVERAGE_CAP', s.get('min_leverage_cap'))}"
+      f"{line('CRYPTO_LEVERAGE_INIT_SYMBOLS', s.get('crypto_leverage_init_symbols'), off='NONE')}"
     )
+    cfg = CryptoMessagePresenter._startup_sections(s, market_lines=market_lines)
     return _box(
       f"{CONNECTED} <b>[Connected] Crypto Worker</b>\n\n{cfg}{_DIVIDER}\n{footer}"
     )

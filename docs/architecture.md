@@ -62,6 +62,7 @@ graph TD
 worker/
 ├── gateways/            # External trading-platform integrations + shared signal pipeline
 │   ├── config.py                 # ExecutionConfig value object (risk/volume params)
+│   ├── risk_level.py             # Whose risk an entry is taken at: broker > .env > signal
 │   ├── market_strategy.py        # MarketStrategyFactory + ExecutorBackedMarket / Forex / Crypto
 │   ├── processor.py              # BaseSignalProcessor — lifecycle, dispatch, SIGNAL path (Template Method)
 │   ├── admin_commands.py         # AdminCommandsMixin — ADMIN FLAT / BLOCK_SIGNAL / ALLOW_SIGNAL

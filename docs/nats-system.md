@@ -85,7 +85,7 @@ Every discarded entry is logged at `ERROR`, one line each (`WORKER_CONNECTED_ACK
   "action": "WORKER_CONNECTED_ACK",
   "account_id": "FOREX-MT5-1234567",
   "timestamp": "2026-06-30T00:00:00+00:00",
-  "settings": { "signal_blocked": true, "max_open_orders": 3 },
+  "settings": { "signal_blocked": true, "max_open_orders": 3, "risk_level": 0 },
   "strategy_magic_map": {
     "MT5_GOLD_M5_V1": 20260409,
     "MT5_FX_M15_V2": 20260410
@@ -118,6 +118,7 @@ The **account settings** the broker holds for this worker, replayed so it comes 
 | --- | --- | --- |
 | `signal_blocked` | `true` re-applies the [`BLOCK_SIGNAL`](nats-admin.md#actions-block_signal--allow_signal) gate (every SIGNAL — live **and** this ACK's `retry_signals` — is skipped); `false` clears it, exactly as `ALLOW_SIGNAL` does | The gate keeps its current value: its default (*allowed*) after a restart, or whatever ADMIN last set on a reconnect that kept the process alive |
 | `max_open_orders` | Becomes this worker's open-position cap — see [the exposure-cap guard](design-decisions.md#signal-execution--key-design-decisions). `0` disables the cap and is a real value, not an absence | The cap keeps its current value: the `5` backfill after a restart, or whatever the broker last pushed |
+| `risk_level` | `1`–`5`: every new entry is taken at that risk — see [Entry Risk](signal-execution.md#entry-risk--broker-env-or-the-signal). `0` is "default" and hands the decision back to `.env` and the signal; it is a number so that it differs from "not pushed". A change while the worker runs is announced on Telegram | The level keeps its current value: `0` after a restart, or whatever the broker last pushed |
 
 **`max_open_orders` replaces the `MAX_OPEN_ORDERS` .env setting, which no longer exists.** The broker owns the cap: it resolves the account's own value against its own broker-wide default and sends one concrete number, so this worker never has to know a global default exists, and a stale value on a host can no longer disagree with what an owner set. It is stored into the live settings dict under `max_open_orders` — the exact key the old `.env` value populated — so `guard.max_open_orders_rejection` and every other consumer read it unchanged. `worker/settings.py` keeps the field with a default of `5`, deliberately **without** an env var, purely as the backfill for the window before the first handshake and for a broker too old to send the field.
 
@@ -176,7 +177,7 @@ The broker sends the whole block rather than only the field that changed, since 
   "action": "WORKER_SETTINGS_UPDATE",
   "account_id": "FOREX-MT5-1234567",
   "timestamp": "2026-06-30T00:05:00+00:00",
-  "settings": { "signal_blocked": false, "max_open_orders": 3 }
+  "settings": { "signal_blocked": false, "max_open_orders": 3, "risk_level": 2 }
 }
 ```
 

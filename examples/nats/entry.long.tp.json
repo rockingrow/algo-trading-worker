@@ -15,6 +15,53 @@
   "move_sl_to_be": null,
   "is_running": true,
   "risk_percent": 1.0,
+  "risk_levels": {
+    "1": {
+      "price": 2350.5,
+      "quantity": 0.1,
+      "sl": 2340.0,
+      "tp1": null,
+      "tp2": null,
+      "tp": 2390.0,
+      "risk_percent": 1.0
+    },
+    "2": {
+      "price": 2350.5,
+      "quantity": 0.14,
+      "sl": 2335.65,
+      "tp1": null,
+      "tp2": null,
+      "tp": 2406.36,
+      "risk_percent": 2.0
+    },
+    "3": {
+      "price": 2350.5,
+      "quantity": 0.17,
+      "sl": 2332.31,
+      "tp1": null,
+      "tp2": null,
+      "tp": 2418.92,
+      "risk_percent": 3.0
+    },
+    "4": {
+      "price": 2350.5,
+      "quantity": 0.2,
+      "sl": 2329.5,
+      "tp1": null,
+      "tp2": null,
+      "tp": 2429.5,
+      "risk_percent": 4.0
+    },
+    "5": {
+      "price": 2350.5,
+      "quantity": 0.22,
+      "sl": 2327.02,
+      "tp1": null,
+      "tp2": null,
+      "tp": 2438.32,
+      "risk_percent": 5.0
+    }
+  },
   "use_equity_sizing": false,
   "is_scale_position": null,
   "scale_strategy": null,

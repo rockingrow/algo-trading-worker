@@ -4,6 +4,7 @@
   "timestamp": "2026-06-30T00:05:00Z",
   "settings": {
     "signal_blocked": false,
-    "max_open_orders": 3
+    "max_open_orders": 3,
+    "risk_level": 2
   }
 }

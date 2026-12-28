@@ -46,19 +46,18 @@ class ForexMessagePresenter(BaseMessagePresenter):
   @staticmethod
   def startup(settings_dict: dict, footer: str) -> str:
     s = settings_dict
-    volume_config = (
-      f"{ForexMessagePresenter._volume_decision_line(s)}"
-      f"CAPITAL: <b>{s.get('capital')} {s.get('capital_currency', '')}</b>\n"
-      f"{ForexMessagePresenter._risk_percentage_line(s)}"
-      f"{ForexMessagePresenter._use_account_equity_line(s)}"
-      f"{ForexMessagePresenter._tp1_percent_line(s)}"
-      f"{ForexMessagePresenter._tp1_be_line(s)}"
-      f"{ForexMessagePresenter._max_open_orders_line(s)}"
-      f"{ForexMessagePresenter._multi_strategy_line(s, 'FOREX')}"
-      f"{ForexMessagePresenter._multi_positions_line(s, 'FOREX')}"
+    line = ForexMessagePresenter._setting_line
+    market_lines = (
+      f"{line('FOREX_PLATFORM', s.get('forex_platform'))}"
+      f"{line('FOREX_HEDGE_MODE', bool(s.get('forex_hedge_mode')))}"
+      f"{line('FOREX_ALLOW_MULTI_STRATEGY_PER_SYMBOL', bool(s.get('forex_allow_multi_strategy_per_symbol')))}"
+      f"{line('FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL', bool(s.get('forex_allow_multi_positions_per_symbol')))}"
+      f"{line('FOREX_MAX_RISK_RATIO', s.get('forex_max_risk_ratio'), off='NO LIMIT')}"
+      f"{line('FOREX_WEEKEND_TRADING', bool(s.get('forex_weekend_trading')))}"
     )
+    cfg = ForexMessagePresenter._startup_sections(s, market_lines=market_lines)
     return _box(
-      f"{CONNECTED} <b>[Connected] FOREX Worker</b>\n\n{volume_config}{_DIVIDER}\n{footer}"
+      f"{CONNECTED} <b>[Connected] FOREX Worker</b>\n\n{cfg}{_DIVIDER}\n{footer}"
     )
 
   @staticmethod

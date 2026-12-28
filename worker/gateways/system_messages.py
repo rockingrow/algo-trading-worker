@@ -32,6 +32,7 @@ from worker.schemas.inbox_schema import (
   WorkerSettingsSchema,
 )
 from worker.schemas.nats_schema import NatsSubjectEnum
+from worker.schemas.risk_schema import RISK_LEVEL_DEFAULT
 from worker.schemas.signal_schema import SignalSchema
 from worker.schemas.system_schema import (
   SystemActionEnum,
@@ -574,6 +575,30 @@ class SystemMessagesMixin:
       self._set_signals_blocked(settings.signal_blocked)
     if settings.max_open_orders is not None:
       self._set_max_open_orders(settings.max_open_orders)
+    if settings.risk_level is not None:
+      self._set_risk_level(settings.risk_level)
+
+  def _set_risk_level(self, risk_level: int) -> None:
+    """Store the risk level the owner picked, which every new entry reads.
+
+    Tells the operator on a real change, because the next entries get another
+    size and other stops. Not for the first configuration of a session: the
+    startup message is about to show it.
+    """
+    current = self.settings.get("risk_level") or RISK_LEVEL_DEFAULT
+    self.settings["risk_level"] = risk_level
+    if current == risk_level:
+      log.info("[SYSTEM] Risk level already %s — no change.", risk_level)
+      return
+    log.warning(
+      "[SYSTEM] Risk level now %s for this worker (was %s, 0 = default).",
+      risk_level,
+      current,
+    )
+    if self._configured:
+      self.ctx.channel_notifier.send_message(
+        self.presenter.risk_changed(self.settings, self._current_footer())
+      )
 
   def _set_max_open_orders(self, max_open_orders: int) -> None:
     """Store the broker's exposure cap, which the entry guard reads per signal.

@@ -28,6 +28,7 @@
       "move_sl_to_be": null,
       "is_running": true,
       "risk_percent": 1.0,
+      "risk_levels": null,
       "use_equity_sizing": true,
       "is_scale_position": null,
       "scale_strategy": null,
@@ -36,7 +37,8 @@
   ],
   "settings": {
     "signal_blocked": false,
-    "max_open_orders": 5
+    "max_open_orders": 5,
+    "risk_level": 0
   },
   "crypto_leverage_init": null
 }

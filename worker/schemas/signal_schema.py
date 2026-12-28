@@ -1,8 +1,14 @@
 from datetime import datetime
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
+
+from worker.schemas.risk_schema import (
+  RiskChoice,
+  RiskLevelSchema,
+  salvage_risk_levels,
+)
 
 
 class SignalActionEnum(str, Enum):
@@ -85,6 +91,11 @@ class SignalSchema(BaseModel):
   tp: Optional[float] = None
   is_running: Optional[bool] = None
   risk_percent: Optional[float] = None
+  # The same entry at other risks, keyed "1".."5" (percent). Entries only, and
+  # only from a producer that computes them; the fields above stay the book's
+  # default. See :mod:`worker.gateways.risk_level`. Input only: the entry is stored
+  # and reported with the one bracket it was executed with.
+  risk_levels: Optional[dict[str, RiskLevelSchema]] = Field(default=None, exclude=True)
   # Scale-in (averaging) support. When ``is_scale_position`` is True the broker
   # has already scaled SL/TP1/TP2/quantity in this payload and sends the
   # ``scaling`` object as metadata. The worker uses those values as-is and only
@@ -100,6 +111,23 @@ class SignalSchema(BaseModel):
   # the worker's own ``USE_ACCOUNT_EQUITY`` is left unset (None) — see
   # :meth:`worker.gateways.config.ExecutionConfig.resolve_equity_sizing`.
   use_equity_sizing: Optional[bool] = None
+
+  # What this worker decided about the entry's risk. Private, so that no payload
+  # can set it and it never reaches the stored message.
+  _risk_choice: Optional[RiskChoice] = PrivateAttr(default=None)
+
+  @field_validator("risk_levels", mode="before")
+  @classmethod
+  def _salvage_risk_levels(cls, value: Any) -> Any:
+    return salvage_risk_levels(value)
+
+  @property
+  def risk_choice(self) -> Optional[RiskChoice]:
+    """The risk this entry is taken at, or ``None`` before it was decided."""
+    return self._risk_choice
+
+  def set_risk_choice(self, choice: RiskChoice) -> None:
+    self._risk_choice = choice
 
   @property
   def take_profit(self) -> Optional[float]:

@@ -17,7 +17,7 @@ this base is purely for code reuse, not for polymorphic dispatch.
 from __future__ import annotations
 
 import html
-from typing import Optional
+from typing import Any, Optional
 
 from worker.icons import (
   ALARM,
@@ -29,6 +29,12 @@ from worker.icons import (
   STOP,
   SUCCESS,
   WARNING,
+)
+from worker.schemas.risk_schema import (
+  RISK_LEVEL_DEFAULT,
+  RISK_LEVELS,
+  RiskChoice,
+  RiskSourceEnum,
 )
 from worker.schemas.signal_schema import SignalActionEnum, SignalSchema
 from worker.services.notification_service import _box
@@ -75,6 +81,38 @@ def pnl_line(profit: Optional[float], *, label: str = "PnL") -> str:
   return f"{label}: <b>{profit:+.2f}</b>{suffix}\n"
 
 
+#: Where the risk of an entry was set, in the words an owner knows it by.
+_RISK_SOURCE_LABELS = {
+  RiskSourceEnum.BROKER.value: "Broker /risk",
+  RiskSourceEnum.WORKER_ENV.value: "Worker .env",
+  RiskSourceEnum.SIGNAL.value: "Signal (book default)",
+  RiskSourceEnum.WORKER_FALLBACK.value: "Worker .env (signal has none)",
+}
+
+
+def risk_lines(
+  percent: Optional[float],
+  source: Optional[str],
+  level: Optional[int] = None,
+  book_percent: Optional[float] = None,
+  note: Optional[str] = None,
+) -> list[str]:
+  """The risk of one entry: how much, who set it, and what the book asked for
+  when that is not what was used. Shared by the per-action and cycle messages,
+  so the two cannot describe one trade differently."""
+  if percent is None and note is None:
+    return []
+  value = "n/a" if percent is None else f"{percent:g}%"
+  suffix = f" (Level {level})" if level is not None else ""
+  label = _RISK_SOURCE_LABELS.get(str(source), str(source))
+  lines = [f"Risk: <b>{value}</b>{suffix}, set by: <b>{html.escape(label)}</b>"]
+  if source != RiskSourceEnum.SIGNAL.value and book_percent is not None:
+    lines.append(f"Book default: {book_percent:g}%")
+  if note:
+    lines.append(f"{WARNING} {html.escape(note)}")
+  return lines
+
+
 class BaseMessagePresenter:
   """Market-agnostic message fragments shared by every concrete presenter."""
 
@@ -96,18 +134,15 @@ class BaseMessagePresenter:
     return pnl_line(result.get("profit"))
 
   @staticmethod
-  def _risk_line(risk_info) -> str:
-    """Render the risk percent line, or '' when risk info is unavailable.
-
-    ``risk_info`` is a ``(risk_percent, is_custom)`` tuple produced by the
-    processor for LONG/SHORT entries when VOLUME_DECISION_ENABLED is on.
-    ``is_custom`` is True when USE_CUSTOM_RISK_PERCENTAGE overrides the signal.
-    """
-    if risk_info is None:
+  def _risk_line(risk: Optional[RiskChoice]) -> str:
+    """Render the risk an entry was taken at and where it was set, or '' for an
+    exit and for an entry whose signal states no risk."""
+    if risk is None:
       return ""
-    risk_percent, is_custom = risk_info
-    gear = f" {GEAR}" if is_custom else ""
-    return f"Risk: <b>{risk_percent}%</b>{gear}\n"
+    lines = risk_lines(
+      risk.percent, risk.source.value, risk.level, risk.book_percent, risk.note
+    )
+    return "".join(f"{line}\n" for line in lines)
 
   @staticmethod
   def _fmt_percent(value) -> str:
@@ -206,6 +241,7 @@ class BaseMessagePresenter:
     sits between the position block and the account footer:
 
         ----------------------------------
+        BROKER_RISK_LEVEL: DEFAULT
         RISK_PERCENTAGE: ENABLED (3.0%)
         USE_ACCOUNT_EQUITY: ENABLED
         POSITION_TP1_PERCENT: ENABLED (50.0%)
@@ -220,6 +256,7 @@ class BaseMessagePresenter:
     return (
       f"{_DIVIDER}\n"
       f"{BaseMessagePresenter._volume_decision_line(s)}"
+      f"{BaseMessagePresenter._broker_risk_line(s)}"
       f"{BaseMessagePresenter._risk_percentage_line(s)}"
       f"{BaseMessagePresenter._use_account_equity_line(s)}"
       f"{BaseMessagePresenter._tp1_percent_line(s)}"
@@ -314,6 +351,101 @@ class BaseMessagePresenter:
     if not settings_dict.get(key, False):
       return ""
     return f"{market.upper()}_ALLOW_MULTI_POSITIONS_PER_SYMBOL: <b>ENABLED</b>\n"
+
+  @staticmethod
+  def _broker_risk_line(settings_dict: dict) -> str:
+    """The level the owner picked with /risk; DEFAULT when they left it alone."""
+    level = settings_dict.get("risk_level") or RISK_LEVEL_DEFAULT
+    body = "DEFAULT" if level == RISK_LEVEL_DEFAULT else f"LEVEL {level}"
+    return f"BROKER_RISK_LEVEL: <b>{body}</b>\n"
+
+  @staticmethod
+  def _risk_in_effect_line(settings_dict: dict) -> str:
+    """The outcome of the priority broker > .env > signal for the next entry,
+    mirroring :func:`worker.gateways.risk_level.configured_risk`."""
+    s = settings_dict
+    level = s.get("risk_level") or RISK_LEVEL_DEFAULT
+    if level != RISK_LEVEL_DEFAULT:
+      percent, source = level, RiskSourceEnum.BROKER
+    elif s.get("use_custom_risk_percentage", False):
+      percent, source = s.get("risk_percentage"), RiskSourceEnum.WORKER_ENV
+    else:
+      return "RISK IN EFFECT: <b>each book's default</b>, set by: <b>Signal</b>\n"
+    value = BaseMessagePresenter._fmt_percent(percent)
+    suffix = f" (Level {int(percent)})" if percent in RISK_LEVELS else ""
+    return (
+      f"RISK IN EFFECT: <b>{value}</b>{suffix}, set by: "
+      f"<b>{_RISK_SOURCE_LABELS[source.value]}</b>\n"
+    )
+
+  @staticmethod
+  def _setting_line(label: str, value: Any, *, off: Optional[str] = None) -> str:
+    """One startup line. Every state is printed, the switched-off ones too: a
+    line that is missing cannot be told from a setting nobody thought of. *off*
+    is what a zero or unset value means for a limit."""
+    value = getattr(value, "value", value)
+    if off is not None and not value:
+      body = off
+    elif isinstance(value, bool):
+      body = "ENABLED" if value else "DISABLED"
+    elif isinstance(value, (list, tuple)):
+      body = ", ".join(str(item) for item in value) or "NONE"
+    else:
+      body = "n/a" if value is None else str(value)
+    return f"{label}: <b>{html.escape(body)}</b>\n"
+
+  @staticmethod
+  def _startup_sections(settings_dict: dict, *, market_lines: str) -> str:
+    """The configuration part of the startup message, the same for both markets
+    but for *market_lines*.
+
+    Secrets, addresses and chat ids stay out: this text goes to a chat. A new
+    setting is either printed here or listed in the test that compares this
+    message with :meth:`worker.settings.Settings.flat_dump`.
+    """
+    s = settings_dict
+    base = BaseMessagePresenter
+    line = base._setting_line
+    return (
+      f"{base._risk_in_effect_line(s)}"
+      f"{base._broker_risk_line(s)}"
+      f"{base._risk_percentage_line(s)}"
+      f"{base._volume_decision_line(s)}"
+      f"CAPITAL: <b>{s.get('capital')} {s.get('capital_currency', '')}</b>\n"
+      f"{base._use_account_equity_line(s)}"
+      f"{base._tp1_percent_line(s)}"
+      f"{base._tp1_be_line(s)}"
+      f"{line('MAX_OPEN_ORDERS', s.get('max_open_orders'), off='NO LIMIT')}"
+      f"{_DIVIDER}\n"
+      f"SIGNALS: <b>{'BLOCKED' if s.get('signals_blocked') else 'ALLOWED'}</b>\n"
+      f"{line('STRATEGIES', s.get('strategies'), off='NOT CONFIGURED YET')}"
+      f"{line('MAX_ENTRY_DRIFT_R_PERCENT', s.get('max_entry_drift_r_percent'), off='DISABLED')}"
+      f"{line('MAX_ENTRY_DRIFT_PERCENT', s.get('max_entry_drift_percent'), off='DISABLED')}"
+      f"{line('SLIPPAGE_DEVIATION', s.get('slippage_deviation'))}"
+      f"{_DIVIDER}\n"
+      f"{market_lines}"
+      f"{_DIVIDER}\n"
+      f"{line('NOTIFICATION_MODE', s.get('notification_mode'))}"
+      f"{line('LOG_LEVEL', s.get('log_level'))}"
+      f"{line('TELEGRAM_CYCLE_ENABLED', bool(s.get('telegram_cycle_enabled')))}"
+      f"{line('TELEGRAM_LOG_ERRORS_ENABLED', bool(s.get('telegram_log_errors_enabled')))}"
+      f"{line('TELEGRAM_MESSAGE_TIMEZONE', base._utc_offset(s.get('telegram_message_timezone')))}"
+    )
+
+  @staticmethod
+  def _utc_offset(hours: Optional[float]) -> str:
+    return f"UTC{hours:+g}" if hours else "UTC"
+
+  @staticmethod
+  def risk_changed(settings_dict: dict, footer: str) -> str:
+    """The owner picked another risk level while the worker was running."""
+    return _box(
+      f"{SUCCESS} <b>Risk Changed</b>\n\n"
+      f"{BaseMessagePresenter._risk_in_effect_line(settings_dict)}"
+      f"Applies to new entries of every book. Open positions keep their "
+      f"size, SL and TP.\n"
+      f"{_DIVIDER}\n{footer}"
+    )
 
   @staticmethod
   def signal_rejected(reason: str, footer: str) -> str:

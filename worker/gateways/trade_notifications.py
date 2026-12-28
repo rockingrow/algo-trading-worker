@@ -125,7 +125,7 @@ class TradeNotificationsMixin:
     from the result (what actually happened), so a fill that slipped shows both
     sides of the story.
     """
-    risk_info = self._resolve_risk_info(signal)
+    risk = signal.risk_choice
     return CycleEventSchema(
       action=signal.action.value,
       outcome=outcome,
@@ -136,8 +136,11 @@ class TradeNotificationsMixin:
       tp1=signal.tp1,
       tp2=signal.tp2,
       tp=signal.tp,
-      risk_percent=risk_info[0] if risk_info else None,
-      risk_custom=bool(risk_info[1]) if risk_info else False,
+      risk_percent=risk.percent if risk else None,
+      risk_level=risk.level if risk else None,
+      risk_source=risk.source.value if risk else None,
+      risk_book_percent=risk.book_percent if risk else None,
+      risk_note=risk.note if risk else None,
       auto_volume=not self.config.uses_payload_quantity(
         getattr(signal, "use_equity_sizing", None)
       ),

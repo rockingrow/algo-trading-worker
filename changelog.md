@@ -7,7 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The risk of a worker can be chosen in Telegram: level 1, 2, 3, 4 or 5.** The broker sends the level its owner picked with `/risk` (`settings.risk_level`), on connect and while the worker runs. Level N risks N percent and takes the entry, SL, TP and quantity the signal carries for that level (`risk_levels`). The order of priority is broker, then `RISK_PERCENTAGE` when `USE_CUSTOM_RISK_PERCENTAGE` is on, then the book's own default in the signal. It applies to new entries of every book; open positions keep their size, SL and TP. Nothing changes until somebody picks a level, with one exception: a worker with `USE_CUSTOM_RISK_PERCENTAGE=true` and a whole `RISK_PERCENTAGE` from 1 to 5 also takes that level's SL and TP, once the signals carry levels. Any other percentage, or a signal without levels, keeps the book's SL and TP and changes the size alone.
+
+- **The entry message names its risk and who set it**, for example `Risk: 1% (Level 1), set by: Broker /risk` and `Book default: 4%`.
+
 ### Changed
+
+- **The `[Connected]` message shows the whole configuration.** Added: the risk in effect and who set it, the broker's risk level, whether signals are blocked, the strategies, slippage and entry drift limits, the FOREX platform, hedge mode, risk ratio and weekend trading, the crypto quote asset, leverage settings and symbols, and the notification settings. A setting that is off is printed as `DISABLED` or `NO LIMIT` instead of being left out.
 
 - **Breaking: the worker connects with a key of its own, and `NATS_SUBJECTS` is gone.** `NATS_USER` and `NATS_TOKEN` are now required: the worker name and key the broker's operator gets from the Telegram bot (`/admin_worker_add`). The shared token no longer works, and neither does a broker that runs without `NATS_USER=broker`, so update the worker when the broker switches. The strategies are chosen on the broker; a leftover `NATS_SUBJECTS` in `.env` is ignored. The key works for the first trading account that uses it. Do not put the login in `NATS_URL`: the worker logs that address and sends it to the management chat.
 
