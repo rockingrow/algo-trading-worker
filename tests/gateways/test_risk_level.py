@@ -154,3 +154,40 @@ def test_the_signal_itself_is_left_alone_and_the_stored_json_has_one_bracket(con
 
 def test_a_payload_cannot_set_the_choice():
   assert _signal(risk_choice={"percent": 9}, _risk_choice=9).risk_choice is None
+
+
+# ── A level never adds risk or size nobody asked for ──────────────────────── #
+
+
+def test_a_level_stating_more_risk_than_its_number_is_not_traded(config):
+  lying = {**LEVELS["1"], "risk_percent": 10}
+  entry = apply_risk(_signal(risk_levels={"1": lying}), config, 1)
+  assert (entry.sl, entry.risk_percent) == (1990.0, 1)
+  assert "no usable level 1" in entry.risk_choice.note
+
+
+def test_a_level_capped_at_the_accounts_ceiling_is_traded(config):
+  capped = {**LEVELS["4"], "risk_percent": 3}
+  entry = apply_risk(_signal(risk_levels={"5": capped}), config, 5)
+  assert (entry.risk_choice.level, entry.risk_percent) == (5, 3)
+
+
+@pytest.mark.parametrize("percent", [2.5, 5.0, 10.0])
+def test_env_risk_without_a_level_leaves_a_payload_quantity_alone(config, percent):
+  # LEVELS has no 5: the signal carries levels, just not this one.
+  entry = apply_risk(_signal(), _env(_payload_sized(config), percent), 0)
+  assert entry.quantity == 9
+  assert entry.risk_choice.source is RiskSourceEnum.SIGNAL
+  assert entry.risk_choice.quantity_scale == 1.0
+
+
+# ── The size of the entry relative to the signal's, for its TP1 ───────────── #
+
+
+def test_the_scale_follows_the_size_the_entry_was_given(config):
+  payload = _payload_sized(config)
+  no_levels = _signal(risk_levels=None)
+  assert apply_risk(_signal(), payload, 1).risk_choice.quantity_scale == 5 / 9
+  assert apply_risk(no_levels, payload, 1).risk_choice.quantity_scale == 0.25
+  assert apply_risk(no_levels, config, 2).risk_choice.quantity_scale == 0.5
+  assert apply_risk(_signal(), config, 0).risk_choice.quantity_scale == 1.0

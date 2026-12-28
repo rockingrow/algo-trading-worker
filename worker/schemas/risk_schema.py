@@ -79,3 +79,6 @@ class RiskChoice:
   book_percent: Optional[float] = None
   #: Why the choice could not be followed to the letter, if so.
   note: Optional[str] = None
+  #: Size of this entry relative to the one the signal asked for. The signals that
+  #: follow name their quantity for the latter, so a TP1 is multiplied by it.
+  quantity_scale: float = 1.0

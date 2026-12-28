@@ -3467,6 +3467,7 @@ def test_risk_level_from_the_ack_and_back_to_default():
   # The startup message is about to say it, so no second message.
   assert proc.notifications == []
 
+  proc._startup_announced = True
   proc._handle_system_message(_settings_update_payload({"risk_level": 0}))
   assert proc.settings["risk_level"] == 0
   assert proc.notifications == ["risk_changed:0"]
@@ -3530,3 +3531,43 @@ def test_an_exit_is_not_touched_by_the_risk_level():
   proc._process_signal(signal)
   assert handled == [signal]
   assert proc.cycle.recorded[0][3].risk_source is None
+
+
+def test_a_level_that_arrives_after_the_startup_message_is_announced():
+  """The broker refused the first handshake: the startup message went out with
+  the default, and only the retry brought the level."""
+  proc = _settings_proc()
+  proc._footer = "footer"
+  proc.presenter = type(
+    "Presenter",
+    (type(proc).presenter,),
+    {"startup": staticmethod(lambda settings, footer: "startup")},
+  )
+  proc.send_startup_notification()
+  proc.notifications.clear()
+
+  proc.publisher = FakePublisher([_ack_payload(settings={"risk_level": 5})])
+  proc._announce_worker_connected()
+
+  assert "risk_changed:5" in proc.notifications
+
+
+def test_the_stored_position_carries_the_scale_of_its_entry():
+  proc = _settings_proc()
+  proc.settings["risk_level"] = 1
+  proc.handler = fake_handler(
+    handle=lambda sig: {"success": True, "ticket": 9, "price": 2000.0}
+  )
+  proc._entry_rejection = lambda sig: None
+  proc._process_signal(
+    _fresh_signal(
+      SignalActionEnum.LONG,
+      signal_uxid="9F2C4B7E18A3D605",
+      quantity=9,
+      risk_percent=4.0,
+      risk_levels=_risk_levels(),
+    ),
+    lambda: True,
+  )
+  (row,) = proc.ctx.db_service.inserted
+  assert row["quantity_scale"] == pytest.approx(5 / 9)

@@ -582,8 +582,9 @@ class SystemMessagesMixin:
     """Store the risk level the owner picked, which every new entry reads.
 
     Tells the operator on a real change, because the next entries get another
-    size and other stops. Not for the first configuration of a session: the
-    startup message is about to show it.
+    size and other stops. Silent until the startup message is out, which shows
+    the level itself. That message does not wait for a broker that refused the
+    first handshake, so "configured" is not the question here.
     """
     current = self.settings.get("risk_level") or RISK_LEVEL_DEFAULT
     self.settings["risk_level"] = risk_level
@@ -595,7 +596,7 @@ class SystemMessagesMixin:
       risk_level,
       current,
     )
-    if self._configured:
+    if self._startup_announced:
       self.ctx.channel_notifier.send_message(
         self.presenter.risk_changed(self.settings, self._current_footer())
       )

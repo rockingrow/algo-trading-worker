@@ -136,6 +136,8 @@ class BaseSignalProcessor(
   #: Whether the broker has configured this worker since it started, why the last
   #: handshake did not, and the timer that asks again.
   _configured: bool = False
+  #: Whether the startup message, which shows the settings, has been sent.
+  _startup_announced: bool = False
   _handshake_error: Optional[str] = None
   _handshake_retry: Optional[threading.Timer] = None
   #: The stop event of jobs that wait for the first ACK, see start_market_jobs.
@@ -234,6 +236,9 @@ class BaseSignalProcessor(
   def send_startup_notification(self) -> None:
     # What the broker decided is not in the settings dict, or not under a name
     # of its own.
+    # The flag first: a level that arrives while the message is built is then
+    # announced on its own rather than lost.
+    self._startup_announced = True
     shown = {
       **self.settings,
       "signals_blocked": self._signals_blocked,
@@ -824,6 +829,7 @@ class BaseSignalProcessor(
         market_type=self._market_type,
         signal_id=signal.signal_id,
         signal_uxid=signal.signal_uxid,
+        quantity_scale=signal.risk_choice.quantity_scale if signal.risk_choice else 1.0,
       )
     else:
       status = _CLOSE_STATUS_MAP.get(action_val)

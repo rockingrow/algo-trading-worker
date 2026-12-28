@@ -17,6 +17,10 @@ read the same levels, and no executor has to know the priority.
 A whole percent from 1 to 5 picks the signal's bracket of that level. Any other
 percentage, or a signal without that level (TradingView, an older engine), keeps
 the book's bracket and changes the size alone.
+
+``quantity_scale`` on the choice says how much larger or smaller that made the
+entry. It is stored with the position, because a later ``TP1`` still names the
+quantity of the book's own entry.
 """
 
 from __future__ import annotations
@@ -63,10 +67,16 @@ def apply_risk(
 
   level = int(percent) if percent in RISK_LEVELS else None
   bracket = (signal.risk_levels or {}).get(str(level))
-  if bracket is not None and _fits(signal, bracket):
+  if bracket is not None and _fits(signal, bracket, percent):
     return _with_choice(
       signal,
-      RiskChoice(bracket.risk_percent, source, level=level, book_percent=book),
+      RiskChoice(
+        bracket.risk_percent,
+        source,
+        level=level,
+        book_percent=book,
+        quantity_scale=bracket.quantity / signal.quantity if signal.quantity else 1.0,
+      ),
       price=bracket.price if bracket.price is not None else signal.price,
       quantity=bracket.quantity,
       sl=bracket.sl,
@@ -82,23 +92,25 @@ def apply_risk(
     if level is not None
     else None
   )
+  # At one stop, the size is in proportion to the risk.
+  scale = percent / book if book else 1.0
   if not from_quantity:
     return _with_choice(
       signal,
-      RiskChoice(percent, source, book_percent=book, note=note),
+      RiskChoice(percent, source, book_percent=book, note=note, quantity_scale=scale),
       risk_percent=percent,
     )
 
   # The order is sized from the payload's quantity, which is worth the book's
   # risk at the book's stop, so another risk is that quantity in proportion.
-  # A plain .env percentage never touched the quantity of a signal without
-  # levels, and still does not: a TradingView entry keeps the size it was sent.
-  rescales = source is RiskSourceEnum.BROKER or signal.risk_levels is not None
-  if rescales and signal.quantity and book:
+  # Only for a level somebody picked with /risk: a .env percentage has never touched
+  # a payload's quantity, and a worker that has carried one for months must not
+  # change its size because the signals gained a field.
+  if source is RiskSourceEnum.BROKER and signal.quantity and book:
     return _with_choice(
       signal,
-      RiskChoice(percent, source, book_percent=book, note=note),
-      quantity=signal.quantity * percent / book,
+      RiskChoice(percent, source, book_percent=book, note=note, quantity_scale=scale),
+      quantity=signal.quantity * scale,
       risk_percent=percent,
     )
   ignored = f"{percent:g}% not applied, the signal's own quantity is used"
@@ -145,9 +157,13 @@ def _with_choice(signal: SignalSchema, choice: RiskChoice, **update) -> SignalSc
   return entry
 
 
-def _fits(signal: SignalSchema, level: RiskLevelSchema) -> bool:
+def _fits(signal: SignalSchema, level: RiskLevelSchema, percent: float) -> bool:
   """Whether *level* is the same trade as *signal* at another risk: the same
-  targets present, and every one of them on its proper side of the entry."""
+  targets present, every one of them on its proper side of the entry, and no more
+  risk than the *percent* that was asked for. Less is fine: the engine caps the
+  higher levels at its account's ceiling."""
+  if level.risk_percent > percent:
+    return False
   for name in ("tp", "tp1", "tp2"):
     if (getattr(signal, name) is None) != (getattr(level, name) is None):
       return False

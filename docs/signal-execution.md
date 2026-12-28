@@ -32,11 +32,11 @@ An entry may carry the same trade at other risks in `risk_levels`, keyed `"1"` t
 
 - **A whole percent from 1 to 5** replaces price, SL, TP and quantity with that level's. Guards, sizing, the stored position, the `TRADE` event and the messages all see those values.
 - **Any other percent (2.5), or a level the signal does not have**, keeps the book's SL and TP and changes the size alone. When a level was asked for, the entry message says it was missing.
-- **When the entry is sized from the payload's quantity** (below) and the level is missing, the broker's choice rescales that quantity by `percent / risk_percent`. `RISK_PERCENTAGE` does not do so for a signal without `risk_levels`; the message then says that it was not applied.
-- **A level that is malformed**, has another set of targets than the entry, or a stop or target on the wrong side, counts as missing. It never refuses the signal.
-- Exits are not affected, and an open position keeps the levels it was opened with.
+- **When the entry is sized from the payload's quantity** (below) and the level is missing, the broker's choice rescales that quantity by `percent / risk_percent`. `RISK_PERCENTAGE` never does so; the message then says that it was not applied.
+- **A level that is malformed**, states more risk than its number, has another set of targets than the entry, or a stop or target on the wrong side, counts as missing. It never refuses the signal.
+- An open position keeps the levels it was opened with. A `TP1` that is sized by its own `quantity` (`VOLUME_DECISION_ENABLED=false`) is multiplied by the ratio between the size opened and the size the signal asked for (`positions.quantity_scale`), so it closes the same share.
 - The broker's minimum lot is still a floor: on a small account the money at risk can exceed the level. `FOREX_MAX_RISK_RATIO` rejects such entries.
-- **A level wider than the book's own bracket outlives it.** The producer closes the cycle when its own bracket is hit and sends no further exit, so from then on such a position has only its resting SL and TP.
+- **A level wider than the book's own bracket outlives it.** When the book's bracket is hit, the strategy considers the trade closed and sends no exit for it. From then on such a position has its resting SL and TP, `/flat`, and the producer's `FLAT` when its market closes for the weekend.
 
 ### Entry Sizing Mode — `USE_ACCOUNT_EQUITY` vs `position.use_equity_sizing`
 
