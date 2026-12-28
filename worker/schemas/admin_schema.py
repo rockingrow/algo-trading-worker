@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict
 class AdminActionEnum(str, Enum):
   FLAT = "FLAT"
   # Signal-execution control (private subject only). BLOCK_SIGNAL makes the
-  # worker skip executing every incoming SIGNAL; ALLOW_SIGNAL resumes normal
+  # worker skip every new entry, not the exits; ALLOW_SIGNAL resumes normal
   # execution. Account-scoped, so both travel on the private ADMIN subject.
   BLOCK_SIGNAL = "BLOCK_SIGNAL"
   ALLOW_SIGNAL = "ALLOW_SIGNAL"
@@ -68,5 +68,5 @@ class PrivateAdminFlatSchema(PrivateAdminSchema):
 
 class PrivateAdminSignalControlSchema(PrivateAdminSchema):
   """``BLOCK_SIGNAL`` / ``ALLOW_SIGNAL`` on the private ADMIN subject — toggles
-  whether the worker executes incoming SIGNALs. Carries only the required
+  whether the worker executes new entries. Carries only the required
   composite identity (no extra fields); the ``action`` decides block vs allow."""

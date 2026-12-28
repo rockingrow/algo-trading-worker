@@ -119,7 +119,7 @@ class BaseSignalProcessor(
   _footer_cache: Optional[str] = None
   _footer_cache_at: float = 0.0
   #: Signal-execution gate (class-level default for the same reason). When True,
-  #: incoming SIGNALs are skipped — toggled by ADMIN BLOCK_SIGNAL/ALLOW_SIGNAL.
+  #: new entries are skipped — toggled by ADMIN BLOCK_SIGNAL/ALLOW_SIGNAL.
   _signals_blocked: bool = False
   #: Serialises the NATS pipeline: each NATS message, the WORKER_CONNECTED_ACK
   #: (whose replay executes signals), and the markets' background handlers that
@@ -169,7 +169,7 @@ class BaseSignalProcessor(
     self.publisher: Optional[NATSPublisher] = None
     self._footer: str = ""
     self._market_type: str = self._market_type_value(settings_dict.get("market_type"))
-    # When True, incoming SIGNALs are skipped (not executed) — toggled by the
+    # When True, new entries are skipped (not executed) — toggled by the
     # private ADMIN actions BLOCK_SIGNAL / ALLOW_SIGNAL. In-memory only: a worker
     # restart resets it to False (unblocked). Read and written only under
     # _pipeline_lock (the listener loop, or an ACK being applied).
@@ -402,7 +402,7 @@ class BaseSignalProcessor(
       signal.timestamp,
     )
 
-    # Exits are never gated so a position can always be closed.
+    # Exits are not gated any further, so a position can always be closed.
     if signal.action not in _ENTRY_ACTIONS:
       self._process_exit(signal, connected)
       return
@@ -541,19 +541,21 @@ class BaseSignalProcessor(
         )
         return True
 
-    # Signal-execution gate: an ADMIN BLOCK_SIGNAL suspends *all* signal
-    # execution for this worker until an ALLOW_SIGNAL clears it. This is the
-    # single funnel for both live signals and the ACK's replay, so blocking
-    # here covers both. Open positions are untouched — they can still be closed
-    # out-of-band via an ADMIN FLAT.
+    # Signal-execution gate: an ADMIN BLOCK_SIGNAL stops new entries until an
+    # ALLOW_SIGNAL clears it. This is the single funnel for both live signals and
+    # the ACK's replay, so blocking here covers both. The exits of what is open
+    # still run: a strategy sends each one once, so one dropped here would leave
+    # the position to its resting stop and target for good.
     if self._signals_blocked:
-      log.warning(
-        "[%s Process] Signal SKIPPED — execution is BLOCKED (BLOCK_SIGNAL) | %s | %s",
-        self.name,
-        signal.symbol,
-        signal.action.value,
-      )
-      return True
+      try:
+        allowed = self._closes_tracked_position(signal)
+      except PositionStoreUnavailableError:
+        # Being unable to close is worse than an exit too many, as for the dedup.
+        # _process_exit asks once more before it binds the exit to a position.
+        allowed = True
+      if not allowed:
+        self._log_blocked(signal)
+        return True
 
     # Unknown-strategy guard: a signal whose strategy has no isolation handle
     # (FOREX: no strategy_magic_map entry) can't be routed. Every code path
@@ -579,6 +581,39 @@ class BaseSignalProcessor(
       )
       return True
     return False
+
+  def _closes_tracked_position(self, signal: SignalSchema) -> bool:
+    """Whether *signal* is an exit of a position this worker tracks.
+
+    The cycle ids are compared as well, because a worker that keeps one position
+    per symbol finds the row by strategy and symbol alone. The exit of an entry
+    the block stopped would find the position of an earlier cycle there and close
+    it. A row or a signal without an id proves nothing, so it does not stop an exit.
+
+    Reads the rows itself: the handler's lookup marks every row but one as closed
+    when it finds several, which a question must not do.
+
+    Raises :class:`PositionStoreUnavailableError`.
+    """
+    if signal.action in _ENTRY_ACTIONS:
+      return False
+    cycles = [
+      position.get("signal_uxid")
+      for position in self.ctx.db_service.get_open_positions_by_strategy(
+        signal.strategy, signal.symbol
+      )
+    ]
+    if not signal.signal_uxid:
+      return bool(cycles)
+    return any(not cycle or cycle == signal.signal_uxid for cycle in cycles)
+
+  def _log_blocked(self, signal: SignalSchema) -> None:
+    log.warning(
+      "[%s Process] Signal SKIPPED — execution is BLOCKED (BLOCK_SIGNAL) | %s | %s",
+      self.name,
+      signal.symbol,
+      signal.action.value,
+    )
 
   def _not_accepted_for(self, signal: SignalSchema) -> bool:
     """Whether *signal* has to wait for the broker to accept this worker.

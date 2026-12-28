@@ -67,7 +67,7 @@ class AdminCommandsMixin:
     * ``FLAT`` (both subjects) — close live positions, then reconcile the DB
       (see :meth:`_handle_admin_flat`).
     * ``BLOCK_SIGNAL`` / ``ALLOW_SIGNAL`` (private only) — toggle whether this
-      worker executes incoming SIGNALs (see :meth:`_handle_signal_control`).
+      worker executes new entries (see :meth:`_handle_signal_control`).
     """
     try:
       data = json.loads(raw)
@@ -164,7 +164,7 @@ class AdminCommandsMixin:
     self, action: AdminActionEnum, data: dict, *, private: bool
   ) -> None:
     """Handle a private ADMIN ``BLOCK_SIGNAL`` / ``ALLOW_SIGNAL``: toggle whether
-    this worker executes incoming SIGNALs.
+    this worker executes new entries. The exits of open positions always run.
 
     Signal control is account-scoped, so it is only accepted on the worker's
     **private** subject (``WORKER.<login>.ADMIN``); the same

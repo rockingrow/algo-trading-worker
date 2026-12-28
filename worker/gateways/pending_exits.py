@@ -57,6 +57,10 @@ class PendingExitsMixin:
     not_kept = "no open position is tracked for it"
     arriving = None
     try:
+      if self._signals_blocked and not self._closes_tracked_position(signal):
+        # Only when the store did not answer the gate, which let the exit pass.
+        self._log_blocked(signal)
+        return
       position = self.handler.tracked_position(signal)
       if position is not None:
         arriving = self.ctx.db_service.add_pending_exit(
@@ -107,9 +111,6 @@ class PendingExitsMixin:
     arrived for it, so a pause between two attempts is cut short. *arriving* is
     the row of that new exit; every other one is late.
     """
-    if self._signals_blocked:
-      # BLOCK_SIGNAL suspends every order; they run after ALLOW_SIGNAL.
-      return
     held_back: set = set()
     try:
       for row in self.ctx.db_service.get_pending_exits(self._market_type):

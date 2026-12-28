@@ -125,13 +125,13 @@ subscribes to both:
 | `FLAT` | market / gateway / strategy / symbol | `ADMIN` (broadcast) | [`admin.flat.broadcast.json`](admin.flat.broadcast.json) |
 | `FLAT` | everything | `ADMIN` (broadcast) | [`admin.flat.all.json`](admin.flat.all.json) |
 
-`BLOCK_SIGNAL` / `ALLOW_SIGNAL` toggle whether the worker **executes incoming
-SIGNALs**. They are account-scoped, so they are accepted on the **private
+`BLOCK_SIGNAL` / `ALLOW_SIGNAL` toggle whether the worker **executes new
+entries**. They are account-scoped, so they are accepted on the **private
 subject only** (the same action on the public `ADMIN` subject is ignored);
 `market` / `gateway` / `account_id` are required and re-validated against the
-worker's identity. While blocked, every incoming SIGNAL is skipped (both live
-and ACK replays) — open positions are untouched and can still be
-closed via an `ADMIN` `FLAT`. The state is in-memory only, so a worker restart
+worker's identity. While blocked, every `LONG` / `SHORT` is skipped (both live
+and ACK replays); open positions still get their TP, SL and FLAT, and can
+be closed via an `ADMIN` `FLAT`. The state is in-memory only, so a worker restart
 resets it to allowed. Handled by `BaseSignalProcessor._handle_signal_control`
 (payload `PrivateAdminSignalControlSchema`).
 
