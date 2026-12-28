@@ -4,6 +4,8 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
+from worker.schemas.risk_schema import RISK_LEVEL_DEFAULT, RISK_LEVELS
+
 
 class SystemActionEnum(str, Enum):
   # Inbound (broker → worker), on this worker's own SYSTEM subject: re-run
@@ -100,6 +102,14 @@ class WorkerSettingsSchema(BaseModel):
   #: sending, so what arrives here is always a concrete number. None == not
   #: pushed, which leaves the worker on its built-in default (5).
   max_open_orders: Optional[int] = Field(default=None, ge=0)
+
+  #: The risk level the owner picked for every book (``/risk`` in the bot): 1-5,
+  #: or 0 for "default", which hands the decision back to ``.env`` and the signal.
+  #: Always a number once the broker knows the setting; None == not pushed, so an
+  #: older broker leaves the level as it is. Applied to new entries only.
+  risk_level: Optional[int] = Field(
+    default=None, ge=RISK_LEVEL_DEFAULT, le=max(RISK_LEVELS)
+  )
 
 
 def _salvage_settings(raw: Any, dropped: list[str]) -> Optional[WorkerSettingsSchema]:

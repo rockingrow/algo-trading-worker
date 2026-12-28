@@ -31,7 +31,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from worker import icons
-from worker.gateways.message_presenter import _DIVIDER, BaseMessagePresenter, pnl_line
+from worker.gateways.message_presenter import (
+  _DIVIDER,
+  BaseMessagePresenter,
+  pnl_line,
+  risk_lines,
+)
 from worker.schemas.cycle_schema import CycleOutcomeEnum, CycleStatusEnum
 from worker.schemas.signal_schema import SignalActionEnum
 from worker.schemas.trade_result import total_profit
@@ -290,8 +295,20 @@ def _position_box(
   if levels:
     lines.append(_joined(levels))
 
+  if entry.get("risk_source"):
+    lines.extend(
+      risk_lines(
+        entry.get("risk_percent"),
+        entry.get("risk_source"),
+        entry.get("risk_level"),
+        entry.get("risk_book_percent"),
+        entry.get("risk_note"),
+      )
+    )
+
   extras = []
-  if entry.get("risk_percent") is not None:
+  # An entry stored before the source was recorded.
+  if entry.get("risk_percent") is not None and not entry.get("risk_source"):
     gear = f" {icons.GEAR}" if entry.get("risk_custom") else ""
     extras.append(f"Risk: {_num(entry.get('risk_percent'))}%{gear}")
   if entry.get("is_scale_position"):

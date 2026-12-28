@@ -336,6 +336,7 @@ class PositionRepository(_SqliteRepository):
     market_type: Optional[str],
     signal_id: Optional[str] = None,
     signal_uxid: Optional[str] = None,
+    quantity_scale: Optional[float] = None,
   ) -> None:
     """Insert a single positions row at ``status``. ref_source_id is seeded from
     ref_id (they diverge later only when a partial close re-tickets the order).
@@ -345,8 +346,8 @@ class PositionRepository(_SqliteRepository):
       cursor = conn.cursor()
       cursor.execute(
         """
-              INSERT INTO positions (ref_source_id, ref_id, signal_id, signal_uxid, strategy, symbol, action, volume, opened_price, status, gateway_return_code, comment, gateway_message, strategy_code, market_type)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              INSERT INTO positions (ref_source_id, ref_id, signal_id, signal_uxid, strategy, symbol, action, volume, opened_price, status, gateway_return_code, comment, gateway_message, strategy_code, market_type, quantity_scale)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           """,
         # Broker-native price, no rounding — see log_position for the rationale.
         (
@@ -365,6 +366,7 @@ class PositionRepository(_SqliteRepository):
           message,
           strategy_code,
           market_type,
+          quantity_scale,
         ),
       )
       conn.commit()
@@ -384,6 +386,7 @@ class PositionRepository(_SqliteRepository):
     market_type: Optional[str] = None,
     signal_id: Optional[str] = None,
     signal_uxid: Optional[str] = None,
+    quantity_scale: Optional[float] = None,
   ):
     try:
       self._insert_position_row(
@@ -401,6 +404,7 @@ class PositionRepository(_SqliteRepository):
         market_type=market_type,
         signal_id=signal_id,
         signal_uxid=signal_uxid,
+        quantity_scale=quantity_scale,
       )
       logger.debug(
         f"Position inserted: ref_source_id={ref_id}, symbol={symbol}, action={action}"

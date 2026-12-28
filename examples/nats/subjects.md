@@ -50,6 +50,11 @@ change the choice while the worker runs. Each payload is a `SignalSchema` and is
   the broker has already baked those multipliers into the payload's
   SL/TP/quantity; the worker only re-applies `scaling.quantity` when it sizes
   the entry itself under `VOLUME_DECISION_ENABLED`.
+- **`risk_levels`** (entries only, else `null`) is the same trade at other
+  risks, keyed `"1"` to `"5"`: `price`, `quantity`, `sl`, `tp1` / `tp2` / `tp` and
+  `risk_percent`. The top-level fields stay the book's default. Which one is
+  executed depends on `settings.risk_level` and `.env`; see
+  `docs/signal-execution.md`, "Entry Risk". `entry.long.tp.json` has all five.
 - **The FLAT directive** is a lighter payload carrying only `strategy`,
   `signal_uxid`, `timestamp`, `action`, `symbol` — no price/quantity, because it
   means "close everything on this strategy".
@@ -178,6 +183,7 @@ Config reaches the worker on **two** paths, and which one applies is decided by
 | `crypto_leverage_init` | CRYPTO | Re-initialise per-symbol leverage on the exchange before trading: `{symbols, default_leverage}`, each field an optional override of `CRYPTO_LEVERAGE_INIT_SYMBOLS` / `MAX_LEVERAGE_CAP`. `default_leverage` is a **cap** — each symbol is set to `min(exchange_max, default_leverage)`. Omitting the section skips the connect-time pass (there is no startup pass); a change made later is broadcast as a standalone `CRYPTO_LEVERAGE_INIT` instead |
 | `settings` | both | The account's settings as the broker holds them: `signal_blocked` (the ADMIN `BLOCK_SIGNAL`/`ALLOW_SIGNAL` gate) and `max_open_orders` (the exposure cap). The worker holds both in memory only, so the broker re-pushes them on every connect — without that, a restart would resume trading under a block nobody lifted, or under the worker's own cap rather than the account's. Every field is optional and `null` means **"not pushed — leave this setting as it is"**, which is why `signal_blocked` is a nullable bool: `false` is the broker explicitly saying "unblocked", a different statement from saying nothing. Fields are salvaged one by one, so a malformed value costs only its own setting. A change made while the worker is connected arrives as a standalone `WORKER_SETTINGS_UPDATE` instead |
 | `settings.max_open_orders` | both | How many positions the account may hold open at once (`0` = no cap). **This replaces the `MAX_OPEN_ORDERS` .env setting, which no longer exists.** The broker owns the value — the account's own, else its broker-wide default — and resolves the two before sending, so what arrives is always a concrete number. It lands in the worker's flat settings dict, which is where `guard.max_open_orders_rejection` already read it, so the entry guard needs no knowledge of where it came from. Omitted (an older broker) leaves the worker on its built-in backfill of `5` |
+| `settings.risk_level` | both | The risk level the owner picked with `/risk`: `1`–`5`, or `0` for default. Beats `RISK_PERCENTAGE`, which beats the signal's own `risk_percent`. New entries only |
 | `retry_signals` | both | Replay of recent SIGNALs for the worker's strategies so a reconnecting worker catches up; each is deduped by `signal_id` and age-gated against `MAX_RETRY_TIMEOUT`. Omitted, `null` or `[]` all mean "nothing to replay" |
 
 The example file shows every section at once as a schema reference; a real ACK

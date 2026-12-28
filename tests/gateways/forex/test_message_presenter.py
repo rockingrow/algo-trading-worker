@@ -30,9 +30,9 @@ def test_startup_banner_shows_max_open_orders():
   assert "MAX_OPEN_ORDERS: <b>7</b>" in msg
 
 
-def test_startup_banner_omits_max_open_orders_when_disabled():
+def test_startup_banner_says_when_there_is_no_order_limit():
   msg = ForexMessagePresenter.startup({"capital": 1000, "max_open_orders": 0}, "FOOTER")
-  assert "MAX_OPEN_ORDERS" not in msg
+  assert "MAX_OPEN_ORDERS: <b>NO LIMIT</b>" in msg
 
 
 def test_startup_banner_shows_multi_strategy_when_enabled():
@@ -42,11 +42,11 @@ def test_startup_banner_shows_multi_strategy_when_enabled():
   assert "FOREX_ALLOW_MULTI_STRATEGY_PER_SYMBOL: <b>ENABLED</b>" in msg
 
 
-def test_startup_banner_omits_multi_strategy_when_disabled():
+def test_startup_banner_shows_multi_strategy_when_disabled():
   msg = ForexMessagePresenter.startup(
     {"capital": 1000, "forex_allow_multi_strategy_per_symbol": False}, "FOOTER"
   )
-  assert "MULTI_STRATEGY" not in msg
+  assert "FOREX_ALLOW_MULTI_STRATEGY_PER_SYMBOL: <b>DISABLED</b>" in msg
 
 
 def test_format_volume_auto_calculated_has_icon():

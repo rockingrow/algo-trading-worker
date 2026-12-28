@@ -15,6 +15,7 @@
   "move_sl_to_be": null,
   "is_running": true,
   "risk_percent": 1.0,
+  "risk_levels": null,
   "use_equity_sizing": null,
   "is_scale_position": null,
   "scale_strategy": null,

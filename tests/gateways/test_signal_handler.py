@@ -570,3 +570,27 @@ def test_flat_scoped_by_uxid_fails_when_the_store_cannot_be_read():
   with pytest.raises(PositionStoreUnavailableError):
     handler.handle(make_signal(SignalActionEnum.FLAT, signal_uxid="uxid-A"))
   assert not any(c.startswith("close_all") for c in strat.calls)
+
+
+@pytest.mark.parametrize(
+  "scale, expected",
+  [(5 / 9, 2.5), (2.0, 9.0), (1.0, 4.5), (None, 4.5)],
+)
+def test_a_tp1_closes_its_share_of_the_size_that_was_opened(scale, expected):
+  """The signal says 4.5 of the 9 it asked for: half, whatever was opened."""
+  seen = []
+
+  class Recording(FakeStrategy):
+    def handle_tp1(self, signal, position_ticket=None):
+      seen.append(signal.quantity)
+      return super().handle_tp1(signal, position_ticket)
+
+  row = {"ref_source_id": "1", "ref_id": "1", "status": "OPENED"}
+  handler = SignalHandler(
+    Recording(open_positions=[object()]),
+    FakeStore([{**row, "quantity_scale": scale}]),
+  )
+  signal = make_signal(SignalActionEnum.TP1, quantity=4.5)
+  assert handler.handle(signal)["success"]
+  assert seen == [pytest.approx(expected)]
+  assert signal.quantity == 4.5

@@ -262,6 +262,8 @@ _RETROFIT_COLUMNS = (
   ("position_logs", "signal_id", "TEXT"),
   ("position_logs", "signal_uxid", "TEXT"),
   ("positions", "sync_version", "INTEGER NOT NULL DEFAULT 0"),
+  # Entry size relative to the signal's own; NULL (an older row) reads as 1.
+  ("positions", "quantity_scale", "REAL"),
   ("position_logs", "attempt_outcome", "TEXT NOT NULL DEFAULT 'EXECUTED'"),
 )
 

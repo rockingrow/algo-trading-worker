@@ -24,20 +24,18 @@ def _executor(cfg, gateway=None):
   )
 
 
-def test_open_position_custom_risk_does_not_crash(config):
-  """USE_CUSTOM_RISK_PERCENTAGE=True must size a VOLUME_DECISION entry without
-  raising.
-
-  Regression: the risk-source log line referenced ``use_signal_risk``, a local
-  only assigned in the non-custom branch, so a custom-risk entry raised
-  ``UnboundLocalError`` after the lot was calculated.
-  """
-  cfg = replace(config, volume_decision_enabled=True, use_custom_risk_percentage=True)
-  ex = _executor(cfg)
-  res = ex.open_position(
-    make_signal(SignalActionEnum.LONG, sl=1990.0, risk_percent=None)
+def test_the_executor_sizes_from_the_risk_on_the_signal(config):
+  """The choice between broker, .env and signal is made before the executor (see
+  worker.gateways.risk_level). An executor with an opinion of its own would put
+  .env above the broker again."""
+  cfg = replace(
+    config,
+    volume_decision_enabled=True,
+    use_custom_risk_percentage=True,
+    risk_percentage=5.0,
   )
-  assert res["success"] is True
+  signal = make_signal(SignalActionEnum.LONG, sl=1990.0, risk_percent=1.0)
+  assert _executor(cfg)._resolve_risk_percent(signal) == (1.0, "signal")
 
 
 def test_open_position_signal_risk_does_not_crash(config):

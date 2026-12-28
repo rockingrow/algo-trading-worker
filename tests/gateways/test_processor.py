@@ -81,6 +81,10 @@ class FakePresenter:
     return "signals_blocked"
 
   @staticmethod
+  def risk_changed(settings_dict, footer):
+    return f"risk_changed:{settings_dict.get('risk_level')}"
+
+  @staticmethod
   def strategies_changed(strategies, footer):
     return f"STRATEGIES {strategies}"
 
@@ -3444,3 +3448,126 @@ def test_both_nats_connections_repeat_the_handshake_when_replaced(monkeypatch):
   assert proc.connect()
   assert built["subscriber"]["on_resubscribed"] is proc._announce_worker_connected
   assert built["publisher"]["on_reconnect"] is proc._announce_worker_connected
+
+
+# ── risk_level: the owner's /risk, pushed by the broker ───────────────────── #
+
+
+def _risk_levels():
+  return {
+    "1": {"quantity": 5, "sl": 1995.0, "tp1": 2010.0, "tp2": 2025.0, "risk_percent": 1}
+  }
+
+
+def test_risk_level_from_the_ack_and_back_to_default():
+  proc = _settings_proc()
+  proc.publisher = FakePublisher([_ack_payload(settings={"risk_level": 2})])
+  proc._announce_worker_connected()
+  assert proc.settings["risk_level"] == 2
+  # The startup message is about to say it, so no second message.
+  assert proc.notifications == []
+
+  proc._startup_announced = True
+  proc._handle_system_message(_settings_update_payload({"risk_level": 0}))
+  assert proc.settings["risk_level"] == 0
+  assert proc.notifications == ["risk_changed:0"]
+
+  proc._handle_system_message(_settings_update_payload({"risk_level": 0}))
+  assert len(proc.notifications) == 1
+
+
+@pytest.mark.parametrize("bad", [6, -1, "high", 1.5])
+def test_an_invalid_risk_level_costs_only_itself(bad):
+  proc = _settings_proc()
+  proc.settings["risk_level"] = 2
+  proc._handle_system_message(
+    _settings_update_payload({"risk_level": bad, "max_open_orders": 3})
+  )
+  assert proc.settings["risk_level"] == 2
+  assert proc.settings["max_open_orders"] == 3
+
+
+def test_a_push_without_risk_level_leaves_it_as_it_is():
+  proc = _settings_proc()
+  proc.settings["risk_level"] = 2
+  proc._handle_system_message(_settings_update_payload({"max_open_orders": 3}))
+  assert proc.settings["risk_level"] == 2
+
+
+def test_the_chosen_level_reaches_guards_handler_database_and_message():
+  proc = _settings_proc()
+  proc.settings["risk_level"] = 1
+  handled, judged = [], []
+  proc.handler = fake_handler(
+    handle=lambda sig: (
+      handled.append(sig) or {"success": True, "ticket": 9, "price": 2000.0}
+    )
+  )
+  proc._entry_rejection = lambda sig: judged.append(sig)
+  proc._process_signal(
+    _fresh_signal(
+      SignalActionEnum.LONG,
+      signal_uxid="9F2C4B7E18A3D605",
+      risk_percent=4.0,
+      risk_levels=_risk_levels(),
+    )
+  )
+
+  assert judged[0].sl == handled[0].sl == 1995.0
+  assert '"sl":1995.0' in proc.db.inserted[0]["message"]
+  event = proc.cycle.recorded[0][3]
+  assert (event.sl, event.risk_percent, event.risk_level) == (1995.0, 1, 1)
+  assert (event.risk_source, event.risk_book_percent) == ("BROKER", 4.0)
+
+
+def test_an_exit_is_not_touched_by_the_risk_level():
+  proc = _settings_proc()
+  proc.settings["risk_level"] = 1
+  handled = []
+  proc.handler = fake_handler(
+    handle=lambda sig: handled.append(sig) or {"success": True, "ticket": 9}
+  )
+  signal = _fresh_signal(SignalActionEnum.TP1, signal_uxid="9F2C4B7E18A3D605")
+  proc._process_signal(signal)
+  assert handled == [signal]
+  assert proc.cycle.recorded[0][3].risk_source is None
+
+
+def test_a_level_that_arrives_after_the_startup_message_is_announced():
+  """The broker refused the first handshake: the startup message went out with
+  the default, and only the retry brought the level."""
+  proc = _settings_proc()
+  proc._footer = "footer"
+  proc.presenter = type(
+    "Presenter",
+    (type(proc).presenter,),
+    {"startup": staticmethod(lambda settings, footer: "startup")},
+  )
+  proc.send_startup_notification()
+  proc.notifications.clear()
+
+  proc.publisher = FakePublisher([_ack_payload(settings={"risk_level": 5})])
+  proc._announce_worker_connected()
+
+  assert "risk_changed:5" in proc.notifications
+
+
+def test_the_stored_position_carries_the_scale_of_its_entry():
+  proc = _settings_proc()
+  proc.settings["risk_level"] = 1
+  proc.handler = fake_handler(
+    handle=lambda sig: {"success": True, "ticket": 9, "price": 2000.0}
+  )
+  proc._entry_rejection = lambda sig: None
+  proc._process_signal(
+    _fresh_signal(
+      SignalActionEnum.LONG,
+      signal_uxid="9F2C4B7E18A3D605",
+      quantity=9,
+      risk_percent=4.0,
+      risk_levels=_risk_levels(),
+    ),
+    lambda: True,
+  )
+  (row,) = proc.ctx.db_service.inserted
+  assert row["quantity_scale"] == pytest.approx(5 / 9)
