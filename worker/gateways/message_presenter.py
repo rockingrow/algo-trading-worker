@@ -458,22 +458,23 @@ class BaseMessagePresenter:
 
   @staticmethod
   def signals_blocked(footer: str) -> str:
-    """An ADMIN ``BLOCK_SIGNAL`` took effect: the worker will now skip executing
-    every incoming SIGNAL until an ``ALLOW_SIGNAL`` clears it. Market-agnostic."""
+    """An ADMIN ``BLOCK_SIGNAL`` took effect: the worker will now skip every new
+    entry until an ``ALLOW_SIGNAL`` clears it. Market-agnostic."""
     return _box(
       f"{STOP} <b>Signals Blocked</b>\n\n"
-      f"Incoming signals will be <b>skipped</b> and <b>NOT executed</b>.\n"
-      f"Open positions are unaffected; send <b>ALLOW_SIGNAL</b> to resume.\n"
+      f"New entries will be <b>skipped</b> and <b>NOT executed</b>.\n"
+      f"Open positions still get their TP, SL and FLAT; send "
+      f"<b>ALLOW_SIGNAL</b> to resume.\n"
       f"{_DIVIDER}\n{footer}"
     )
 
   @staticmethod
   def signals_allowed(footer: str) -> str:
-    """An ADMIN ``ALLOW_SIGNAL`` took effect: the worker resumes executing
-    incoming SIGNALs. Market-agnostic."""
+    """An ADMIN ``ALLOW_SIGNAL`` took effect: the worker executes new entries
+    again. Market-agnostic."""
     return _box(
       f"{SUCCESS} <b>Signals Allowed</b>\n\n"
-      f"Incoming signals will be <b>executed</b> normally again.\n"
+      f"New entries will be <b>executed</b> normally again.\n"
       f"{_DIVIDER}\n{footer}"
     )
 

@@ -374,9 +374,10 @@ def test_exit_signal_updates_status():
   assert proc.notifications == ["filled:SL:5"]
 
 
-def test_blocked_signals_are_skipped():
-  # BLOCK_SIGNAL sets _signals_blocked; every incoming signal is then skipped
-  # (no order, no DB write, no notification) until ALLOW_SIGNAL clears it.
+def test_blocked_entries_are_skipped():
+  # BLOCK_SIGNAL sets _signals_blocked; every new entry is then skipped (no order,
+  # no DB write, no notification) until ALLOW_SIGNAL clears it. The exits, which
+  # still run, are covered against the real store in test_pending_exits.py.
   result = {"success": True, "ticket": 555, "price": 30000.0, "volume": 0.02}
   proc = FakeProcessor(result)
   proc._signals_blocked = True
