@@ -26,6 +26,7 @@ from abc import ABC, abstractmethod
 from typing import Any, List, Optional
 
 from worker.gateways.config import ExecutionConfig
+from worker.gateways.errors import PositionsUnavailableError
 from worker.gateways.position_matching import filter_by_ticket
 from worker.interfaces.executor_protocol import TradeExecutorProtocol
 from worker.logger import get_logger
@@ -69,6 +70,15 @@ class BaseMarketStrategy(ABC):
     the order would really get. Concrete (not abstract) with a ``None`` default
     — the guard treats that as "no quote available" and skips, so a market
     implementation or test double that predates the capability keeps working.
+    """
+    return None
+
+  def entry_risk_rejection(self, signal: SignalSchema) -> Optional[str]:
+    """A reason to refuse *signal* because the position would risk more than the
+    market's own ceiling allows, or ``None`` to let it through.
+
+    Asked before the entry is sent, so a refusal is recorded and reported like
+    any other rejected entry. The default has no ceiling.
     """
     return None
 
@@ -194,6 +204,13 @@ class ExecutorBackedMarket(BaseMarketStrategy):
       return None
     return getter(signal)
 
+  def entry_risk_rejection(self, signal: SignalSchema) -> Optional[str]:
+    """Delegate the risk ceiling to an executor that has one."""
+    checker = getattr(self._executor, "entry_risk_rejection", None)
+    if checker is None:
+      return None
+    return checker(signal)
+
   # ── TP1 ──────────────────────────────────────────────────────────────── #
 
   def _resolve_tp1_params(self, signal: SignalSchema) -> tuple[float, bool]:
@@ -301,12 +318,19 @@ class ExecutorBackedMarket(BaseMarketStrategy):
       )
       return close_result
 
-    sl_result = self._executor.update_position_sl(
-      symbol=symbol,
-      new_sl=pos.price_open,
-      position_ticket=pos.ticket,
-      strategy=signal.strategy,
-    )
+    try:
+      sl_result = self._executor.update_position_sl(
+        symbol=symbol,
+        new_sl=pos.price_open,
+        position_ticket=pos.ticket,
+        strategy=signal.strategy,
+      )
+    except PositionsUnavailableError as exc:
+      # Callers read this error as "nothing was sent", which stopped being true
+      # with the partial close: a repeated TP1 would close a second part.
+      raise RuntimeError(
+        f"TP1 closed its part, but the stop was not moved to breakeven: {exc}"
+      ) from exc
     close_result["sl_update"] = sl_result
 
     if not sl_result.get("success"):

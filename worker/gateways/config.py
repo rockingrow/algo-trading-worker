@@ -79,6 +79,10 @@ class ExecutionConfig:
   # When True, always use risk_percentage from settings regardless of signal.
   # When False (default): use signal.risk_percent if present, else risk_percentage.
   use_custom_risk_percentage: bool = False
+  # Largest multiple of the intended risk a FOREX entry may carry once the
+  # broker's minimum lot is applied (FOREX_MAX_RISK_RATIO). 0 disables the check.
+  # Read by ``ForexExecutor.entry_risk_rejection`` only.
+  forex_max_risk_ratio: float = 0.0
 
   @classmethod
   def from_dict(cls, settings_dict: dict) -> "ExecutionConfig":
@@ -99,6 +103,7 @@ class ExecutionConfig:
         settings_dict, _MULTI_POSITIONS_SETTING_BY_MARKET
       ),
       use_custom_risk_percentage=settings_dict.get("use_custom_risk_percentage", False),
+      forex_max_risk_ratio=settings_dict.get("forex_max_risk_ratio") or 0.0,
     )
 
   def resolve_equity_sizing(self, signal_flag: Optional[bool]) -> Optional[bool]:

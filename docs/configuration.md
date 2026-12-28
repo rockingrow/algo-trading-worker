@@ -5,19 +5,19 @@ Configuration is grouped into nested `<specific>Settings` sub-models on the main
 | Group | Access | Covers |
 | --- | --- | --- |
 | `LoggingSettings` | `settings.logging` | `notification_mode`, `log_level` |
-| `NatsSettings` | `settings.nats` | `url`, `token`, `subjects` |
-| `ForexSettings` | `settings.forex` | `platform`, MT5 `server`/`login`/`password`/`path`/`name` |
+| `NatsSettings` | `settings.nats` | `url`, `user`, `token` — all three from the broker's operator (`/admin_worker_add`). `tls://` encrypts from the first byte, for a broker behind Tailscale Funnel or another TLS proxy. There is no list of strategies: the broker picks them |
+| `ForexSettings` | `settings.forex` | `platform`, MT5 `server`/`login`/`password`/`path`/`name`, hedging toggles, `max_risk_ratio` |
 | `CryptoSettings` | `settings.crypto` | `exchange`, API keys, `hedge_mode`, leverage caps, … |
 | `StrategySettings` | `settings.strategy` | `slippage_deviation`, entry-drift limits, `magic_map`, TP1 overrides |
 | `RiskSettings` | `settings.risk` | `capital`, `risk_percentage`, `max_open_orders`, … |
 | `TelegramSettings` | `settings.telegram` | `enabled`, tokens, chat ids, error-log hook |
 | `DatabaseSettings` | `settings.database` | `file` |
 | `WebSettings` | `settings.web` | `host`, `port` |
-| `BrokerSettings` | `settings.broker` | `api_url`, `api_key` |
 
 `market_type` and the derived `account_id` stay at the top level (`settings.market_type` / `settings.account_id`).
 
 - **Env vars are unchanged.** Each group is its own `BaseSettings` that reads the same flat variable names as before (e.g. `NATS_URL`, `MT5_LOGIN`, `MAX_LEVERAGE_CAP`) via per-field `validation_alias` — `.env` files and the initializer in `.env.example` need no changes.
+- **A refused setting is reported without its input.** The startup error names the setting or the settings group and the reason; every settings class sets `hide_input_in_errors`, so check the value itself in `.env`. One message names values on purpose: a duplicate magic number lists the strategies and the number, so you can tell which entry to fix.
 - **One field reads no env var at all:** `risk.max_open_orders`. The broker owns that value (see [the `settings` ACK section](nats-system.md#worker_connected_ack-payload-broker--worker-reply)), so there is no `MAX_OPEN_ORDERS` variable and a line for it in a `.env` does nothing. The field survives with a default of `5` purely as the backfill until the first handshake lands, and its `validation_alias` points at a name nothing sets — without one, pydantic-settings would match the field *name* case-insensitively and a stale `MAX_OPEN_ORDERS` could quietly cap a worker below what the broker told it.
 - **Flat dict for subprocesses.** `Settings.flat_dump()` reproduces the original flat `settings_dict` (legacy keys, with `SecretStr`/enum values intact) that is handed across the multiprocessing fork boundary and consumed by gateways, factories and presenters via `settings_dict.get("<flat_key>")`. Read config off the nested objects (`settings.nats.url`); consume the fork-boundary dict off the flat keys (`settings_dict["nats_url"]`).
 

@@ -52,7 +52,18 @@ MT5_MARGIN_MODE_HEDGING = 2
 # ── Child-process helpers ────────────────────────────────────────────────── #
 
 
-def _health_thread(gateway, notifier, footer_fn, stop_event, log) -> None:
+def _is_weekend_closed(weekend_trading: bool) -> bool:
+  """Whether the weekend window applies to this worker right now.
+
+  Never with ``FOREX_WEEKEND_TRADING`` on: the account trades 24/7 instruments,
+  so a disconnect inside the window is a real outage, as on a weekday.
+  """
+  return not weekend_trading and is_market_closed()
+
+
+def _health_thread(
+  gateway, notifier, footer_fn, stop_event, log, weekend_trading: bool = False
+) -> None:
   """Runs in a daemon thread inside the child process.
 
   Proactively detects a platform disconnect and relaunches/reconnects the
@@ -64,11 +75,14 @@ def _health_thread(gateway, notifier, footer_fn, stop_event, log) -> None:
   MT5 connection once, backs off to ``MT5_HEALTH_INTERVAL_WEEKEND``, and stays
   idle until the market reopens — at which point (the first check after the
   window) it reconnects through the normal path.
+
+  With *weekend_trading* the window is ignored: the connection is kept, checked
+  and recovered as on a weekday.
   """
   name = gateway.name
   closed_for_weekend = False
   while not stop_event.is_set():
-    market_closed = is_market_closed()
+    market_closed = _is_weekend_closed(weekend_trading)
     interval = MT5_HEALTH_INTERVAL_WEEKEND if market_closed else MT5_HEALTH_INTERVAL
     # Interruptible wait so shutdown isn't delayed by the (long) weekend interval.
     if stop_event.wait(interval):
@@ -151,13 +165,14 @@ def _restart_terminal_and_reconnect(gateway, notifier, footer_fn, name, log) -> 
   """Kill/relaunch the terminal and retry the reconnect once more."""
   if not gateway.restart_terminal(startup_wait=15.0):
     log.error(
-      "[%s Health] terminal restart failed (path not configured or exe missing) — manual intervention required.",
+      "[%s Health] terminal restart failed (path unknown, exe missing or the kill was refused) — manual intervention required.",
       name,
     )
     notifier.send_message(
       _box(
         f"{DISCONNECTED} <b>{name} CRASHED</b>\n\n"
-        f"terminal restart failed — path not configured or exe missing.\n"
+        f"terminal restart failed — path unknown, exe missing or the kill was "
+        f"refused; the log has the reason.\n"
         f"Please restart the terminal manually.{footer_fn()}"
       )
     )
@@ -193,7 +208,9 @@ _LISTENER_RECONNECT_ATTEMPTS = 3
 _LISTENER_RECONNECT_DELAY = 5.0  # seconds
 
 
-def _ensure_gateway_connected(gateway, notifier, footer: str, log) -> bool:
+def _ensure_gateway_connected(
+  gateway, notifier, footer: str, log, weekend_trading: bool = False
+) -> bool:
   """Return True if the platform is (or becomes) connected; False if reconnect fails.
 
   Called from the listener thread, under the pipeline lock, before a message that
@@ -205,21 +222,25 @@ def _ensure_gateway_connected(gateway, notifier, footer: str, log) -> bool:
   During the weekend-closed window it makes a single attempt rather than none:
   a broker's 24/7 instruments (crypto CFDs such as BTCUSD) keep trading through
   the window, and a signal for one must still reach the terminal the health
-  thread parked. If that attempt fails, the message is dropped.
+  thread parked. With *weekend_trading* nothing was parked, so it gets the
+  weekday budget.
+
+  The notices here are about the connection. What became of the message is told
+  by the caller, which knows it.
   """
   name = gateway.name
   if gateway.is_connected():
     return True
-  if is_market_closed():
+  if _is_weekend_closed(weekend_trading):
     if gateway.reconnect(max_attempts=1, delay_seconds=0.0):
       log.info("[%s Process] %s reconnected inside the weekend window.", name, name)
       return True
     log.warning(
-      "[%s Process] %s is closed for the weekend — message not executed.", name, name
+      "[%s Process] %s is closed for the weekend and did not reconnect.", name, name
     )
     notifier.send_message(
       _box(
-        f"{DISCONNECTED} <b>[Market Closed] {name} — signal dropped</b>\n\n"
+        f"{DISCONNECTED} <b>[Market Closed] {name}</b>\n\n"
         f"The broker trade server is offline until the market reopens.{footer}"
       )
     )
@@ -236,9 +257,7 @@ def _ensure_gateway_connected(gateway, notifier, footer: str, log) -> bool:
     notifier.send_message(_box(f"{CONNECTED} <b>[Connected] {name}</b>{footer}"))
   else:
     notifier.send_message(
-      _box(
-        f"{DISCONNECTED} <b>[Disconnected] {name} reconnect failed — signal dropped</b>{footer}"
-      )
+      _box(f"{DISCONNECTED} <b>[Disconnected] {name} reconnect failed</b>{footer}")
     )
   return reconnected
 
@@ -432,13 +451,29 @@ class ForexSignalProcessor(BaseSignalProcessor):
     return {
       "account_info_fn": self.gateway.get_account,
       "account_name": self.settings.get("mt5_name"),
-      "strategy_magic_map": self.settings.get("strategy_magic_map") or {},
+      "strategy_magic_map": self.settings.setdefault("strategy_magic_map", {}),
     }
 
   def _ensure_connected(self) -> bool:
-    return _ensure_gateway_connected(self.gateway, self.ctx.notifier, self._footer, log)
+    return _ensure_gateway_connected(
+      self.gateway,
+      self.ctx.notifier,
+      self._footer,
+      log,
+      weekend_trading=self._weekend_trading,
+    )
+
+  def _is_connected(self) -> bool:
+    return self.gateway.is_connected()
+
+  @property
+  def _weekend_trading(self) -> bool:
+    return bool(self.settings.get("forex_weekend_trading"))
 
   def _start_broker_jobs(self, stop_event) -> None:
+    weekend_trading = self._weekend_trading
+    if weekend_trading:
+      log.info("[FOREX] Weekend trading is on: the connection is kept 24/7.")
     threading.Thread(
       target=_health_thread,
       args=(
@@ -447,6 +482,7 @@ class ForexSignalProcessor(BaseSignalProcessor):
         self.gateway.get_account_footer,
         stop_event,
         log,
+        weekend_trading,
       ),
       name="forex-health",
       daemon=True,
@@ -460,6 +496,7 @@ class ForexSignalProcessor(BaseSignalProcessor):
       magic_numbers=self.executor.owned_magics,
       db_service=self.ctx.db_service,
       notifier=self.ctx.channel_notifier,
+      weekend_trading=weekend_trading,
     )
     if job is not None:
       job.start(stop_event=stop_event)
@@ -478,6 +515,7 @@ class ForexSignalProcessor(BaseSignalProcessor):
       gateway=self.gateway,
       magic_for=self._magic_for,
       manual_handler=self._serialized(self._on_manual_position),
+      market_closed_fn=lambda: _is_weekend_closed(weekend_trading),
     ).start(stop_event=stop_event)
 
   # ── Reconciler backstop (from ForexReconcileJob) ──────────────────────── #
@@ -576,7 +614,7 @@ class ForexSignalProcessor(BaseSignalProcessor):
       gateway_return_code=0,
       comment=comment,
       message=None,  # no originating signal JSON
-      strategy_code=None,
+      strategy_code=getattr(pos, "magic", None),
       market_type=self._market_type,
     )
     log.warning(

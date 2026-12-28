@@ -132,6 +132,20 @@ def test_scans_when_no_connection_probe_is_wired(monkeypatch):
   assert _run_once(job, monkeypatch, market_closed=True) == {101}
 
 
+def test_weekend_trading_keeps_the_normal_cadence_while_offline(monkeypatch):
+  # FOREX_WEEKEND_TRADING: nothing parks the connection, so a weekend disconnect
+  # is an outage and polling must resume as soon as it is over.
+  job = MT5EventJob(
+    magic_numbers={1},
+    db_service=None,
+    notifier=_Notifier(),
+    is_connected=lambda: False,
+    weekend_trading=True,
+  )
+  monkeypatch.setattr(mt5_event_job, "is_market_closed", lambda: True)
+  assert job._offline_interval() == job._poll_interval
+
+
 def test_offline_backoff_is_slow_only_over_the_weekend(monkeypatch):
   job = _job({101}, connected=False)
 

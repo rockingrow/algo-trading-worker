@@ -424,3 +424,17 @@ def test_an_admin_flat_counts_toward_the_total():
     )
   ).split("</pre><pre>")[0]
   assert "Realized: <b>-8.50</b>" in position
+
+
+def test_position_box_names_who_set_the_risk():
+  entry = _event(
+    sl=2332.0,
+    risk_percent=1.0,
+    risk_level=1,
+    risk_source="BROKER",
+    risk_book_percent=4.0,
+  )
+  position = _render(_cycle([entry])).split("</pre><pre>")[0]
+  assert "Risk: <b>1%</b> (Level 1), set by: <b>Broker /risk</b>" in position
+  assert "Book default: 4%" in position
+  assert position.count("Risk:") == 1

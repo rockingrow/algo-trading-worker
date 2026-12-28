@@ -533,3 +533,17 @@ def test_stale_attempts_respect_the_cutoff_and_the_market(repo):
   # its own: the other market alone can say whether that order is live.
   forex = [r["signal_id"] for r in repo.stale_signal_attempts(120, "FOREX")]
   assert forex == ["fresh"]
+
+
+def test_the_quantity_scale_of_an_entry_is_read_back_for_its_exits(repo):
+  repo.insert_position(
+    ref_id="1",
+    strategy="s",
+    symbol="XAUUSD",
+    action="long",
+    volume=0.5,
+    opened_price=2000.0,
+    quantity_scale=0.5,
+  )
+  (row,) = repo.get_open_positions_by_strategy("s", "XAUUSD")
+  assert row["quantity_scale"] == 0.5

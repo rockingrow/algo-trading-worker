@@ -23,6 +23,7 @@ from pydantic import ValidationError
 
 from worker.db.errors import PositionStoreUnavailableError
 from worker.gateways.errors import PositionsUnavailableError
+from worker.gateways.pending_exits import NOT_CONNECTED
 from worker.gateways.trade_notifications import _as_text
 from worker.logger import get_logger
 from worker.schemas.admin_schema import (
@@ -58,7 +59,7 @@ class AdminCommandsMixin:
     * the **public** ``ADMIN`` subject — fanned out to every worker with optional
       ``market``/``gateway`` filters and **no** ``account_id`` (not
       account-scoped); or
-    * this worker's **private** ``ADMIN.<market>.<gateway>.<account_id>`` subject
+    * this worker's **private** ``WORKER.<login>.ADMIN`` subject
       — the full composite identity is required and must match this worker.
 
     Supported actions:
@@ -66,7 +67,7 @@ class AdminCommandsMixin:
     * ``FLAT`` (both subjects) — close live positions, then reconcile the DB
       (see :meth:`_handle_admin_flat`).
     * ``BLOCK_SIGNAL`` / ``ALLOW_SIGNAL`` (private only) — toggle whether this
-      worker executes incoming SIGNALs (see :meth:`_handle_signal_control`).
+      worker executes new entries (see :meth:`_handle_signal_control`).
     """
     try:
       data = json.loads(raw)
@@ -79,6 +80,12 @@ class AdminCommandsMixin:
       # FLAT touches the broker (closes live positions), so it needs a live
       # connection; the signal-control toggles below do not.
       if not self._ensure_connected():
+        log.error("[ADMIN FLAT] Not carried out, nothing closed: %s.", NOT_CONNECTED)
+        self.ctx.notifier.send_message(
+          self.presenter.admin_flat_not_executed(
+            NOT_CONNECTED.capitalize(), self._current_footer()
+          )
+        )
         return
       self._handle_admin_flat(data, raw, private=private)
       return
@@ -125,6 +132,15 @@ class AdminCommandsMixin:
         self._account_id,
       )
       return
+    if not self._configured and self._live_positions_carry_strategy:
+      # Live positions are told apart by magic number, and there is none yet: every
+      # row would look "never live" and be marked FLATTED, open or not.
+      log.error(
+        "[ADMIN FLAT] Not carried out, nothing closed: the broker has not accepted "
+        "this worker yet, so it cannot tell which positions are its own. Send it "
+        "again once it has, or close them by hand.",
+      )
+      return
     # Close live broker positions first (source of truth), then reconcile the DB.
     try:
       closed, attempted = self._close_live_positions_for_flat(admin_flat_schema)
@@ -148,10 +164,10 @@ class AdminCommandsMixin:
     self, action: AdminActionEnum, data: dict, *, private: bool
   ) -> None:
     """Handle a private ADMIN ``BLOCK_SIGNAL`` / ``ALLOW_SIGNAL``: toggle whether
-    this worker executes incoming SIGNALs.
+    this worker executes new entries. The exits of open positions always run.
 
     Signal control is account-scoped, so it is only accepted on the worker's
-    **private** subject (``ADMIN.<market>.<gateway>.<account_id>``); the same
+    **private** subject (``WORKER.<login>.ADMIN``); the same
     action arriving on the public ``ADMIN`` subject is ignored. The composite
     identity is required and re-validated against this worker before the toggle
     is applied."""

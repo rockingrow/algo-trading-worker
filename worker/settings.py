@@ -1,11 +1,11 @@
+import math
+import re
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Annotated, Any, Optional
 
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
-
-from worker.schemas.nats_schema import NatsSubjectEnum
 
 
 class MarketTypeEnum(str, Enum):
@@ -37,10 +37,6 @@ class ForexPlatformEnum(str, Enum):
   MT5 = "MT5"
 
 
-NATS_REQUIRED_LISTENING_SUBJECTS: set[NatsSubjectEnum] = {
-  NatsSubjectEnum.ADMIN,
-  NatsSubjectEnum.SYSTEM,
-}
 WATCHDOG_INTERVAL = 10  # seconds
 # Maximum age (seconds, against the signal's own timestamp) a signal replayed in
 # the WORKER_CONNECTED_ACK may still be executed at. Older replays are dropped so
@@ -93,8 +89,15 @@ def is_market_closed(now: Optional[datetime] = None) -> bool:
 # on the main :class:`Settings`. ``serialization_alias`` keeps ``model_dump``
 # emitting the original flat keys, so :meth:`Settings.flat_dump` reproduces the
 # exact legacy ``settings_dict`` every downstream consumer already expects.
+#
+# A refused setting is reported without its input: the text is printed at
+# startup, and for a check on a whole group pydantic would quote every value it
+# read from .env, secrets included.
 _GROUP_CONFIG = SettingsConfigDict(
-  env_file=".env", env_file_encoding="utf-8", extra="ignore"
+  env_file=".env",
+  env_file_encoding="utf-8",
+  extra="ignore",
+  hide_input_in_errors=True,
 )
 
 
@@ -122,7 +125,6 @@ _FLAT_GROUPS = (
   "telegram",
   "database",
   "web",
-  "broker",
 )
 
 
@@ -138,13 +140,31 @@ class LoggingSettings(BaseSettings):
 
 
 class NatsSettings(BaseSettings):
-  """NATS connection + subscriptions."""
+  """NATS connection: the address and the login the broker's operator hands out.
+
+  Which strategies this worker trades is not here. The operator picks them on the
+  broker, and can change them while the worker runs.
+  """
 
   model_config = _GROUP_CONFIG
 
   url: str = _req("NATS_URL", "nats_url")
-  token: Optional[SecretStr] = _opt(None, "NATS_TOKEN", "nats_token")
-  subjects: str = _req("NATS_SUBJECTS", "nats_subjects")
+  # The worker's name on the broker, also a token in its NATS subjects.
+  user: str = _req("NATS_USER", "nats_user")
+  token: SecretStr = _req("NATS_TOKEN", "nats_token")
+
+  @model_validator(mode="after")
+  def _validate_login(self):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,31}", self.user):
+      raise ValueError(
+        "NATS_USER must be the worker name the broker's operator gave you "
+        "(a-z, 0-9, _ and -). A worker no longer connects with a shared token."
+      )
+    if not self.token.get_secret_value():
+      raise ValueError(
+        "NATS_TOKEN must be the key the broker's operator gave you with NATS_USER."
+      )
+    return self
 
 
 class ForexSettings(BaseSettings):
@@ -203,6 +223,32 @@ class ForexSettings(BaseSettings):
   # the isolation its position key assumes. See
   # ``ForexSignalProcessor._enforce_hedge_mode``.
   hedge_mode: bool = _opt(False, "FOREX_HEDGE_MODE", "forex_hedge_mode")
+  # Largest multiple of the intended risk an entry may carry. The broker's
+  # minimum lot is a floor sizing cannot go under, so on a small account an entry
+  # can risk many times RISK_PERCENTAGE; past this ratio it is rejected instead
+  # of placed (see ``ForexExecutor.entry_risk_rejection``). 0 (default) disables
+  # the check, so an existing worker trades as before until it is set.
+  max_risk_ratio: float = _opt(0.0, "FOREX_MAX_RISK_RATIO", "forex_max_risk_ratio")
+  # Keep the platform connection up over the FOREX weekend window (see
+  # :func:`is_market_closed`) for an account that trades 24/7 instruments such as
+  # BTCUSD: the window is then handled like any weekday. Default False parks the
+  # connection, which suits an account whose trade server goes offline.
+  weekend_trading: bool = _opt(False, "FOREX_WEEKEND_TRADING", "forex_weekend_trading")
+
+  @field_validator("max_risk_ratio")
+  @classmethod
+  def validate_max_risk_ratio(cls, v: float) -> float:
+    """Accept 0 (off) or a finite ratio of at least 1.
+
+    Below 1 an entry sized exactly as intended would be rejected, so the value is
+    a mistake (a percentage, most likely) and not a tight limit.
+    """
+    if v != 0 and not (math.isfinite(v) and v >= 1):
+      raise ValueError(
+        "FOREX_MAX_RISK_RATIO must be 0 (disabled) or at least 1: it is a "
+        "multiple of the intended risk, e.g. 1.5."
+      )
+    return v
 
 
 class CryptoSettings(BaseSettings):
@@ -465,15 +511,6 @@ class WebSettings(BaseSettings):
   port: int = _opt(8000, "APP_PORT", "app_port")
 
 
-class BrokerSettings(BaseSettings):
-  """Broker HTTP API."""
-
-  model_config = _GROUP_CONFIG
-
-  api_url: str = _req("BROKER_API_URL", "broker_api_url")
-  api_key: SecretStr = _req("BROKER_API_KEY", "broker_api_key")
-
-
 class Settings(BaseSettings):
   """Application configuration loaded from environment variables and .env file.
 
@@ -484,7 +521,10 @@ class Settings(BaseSettings):
   """
 
   model_config = SettingsConfigDict(
-    env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    env_file=".env",
+    env_file_encoding="utf-8",
+    extra="ignore",
+    hide_input_in_errors=True,
   )
 
   market_type: MarketTypeEnum = MarketTypeEnum.FOREX
@@ -504,7 +544,6 @@ class Settings(BaseSettings):
   telegram: TelegramSettings = Field(default_factory=TelegramSettings)
   database: DatabaseSettings = Field(default_factory=DatabaseSettings)
   web: WebSettings = Field(default_factory=WebSettings)
-  broker: BrokerSettings = Field(default_factory=BrokerSettings)
 
   @model_validator(mode="after")
   def _validate_market_requirements(self):

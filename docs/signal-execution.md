@@ -11,6 +11,33 @@ Every incoming signal is parsed into a `SignalSchema` and passed to `SignalHandl
 | **3 — Full Exit** | `TP2` / `TP` / `SL` / `R_SL` | Close ALL open volume using the **actual live `position.volume`** — signal `quantity` is intentionally ignored. `TP` is the one exit of a single-target trade and is handled exactly as `TP2` |
 | **4 — Flat** | `FLAT` | Close all `OPENED`/`TP1` positions for the strategy+symbol at market price, marks status `FLATTED`. Under `FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL` the close is narrowed to the one ticket the payload's `signal_uxid` tracks, so the strategy's sibling signals on that symbol keep running — and a `FLAT` whose uxid resolves to no tracked row closes **nothing** rather than falling back to the symbol-wide close, which would flatten those siblings to clean up one position that is already gone. The DB row is synced to `FLATTED` without a close **only** when the broker reports nothing to close (`TradeFailureEnum.NO_POSITION`). A close the broker refuses, or one that leaves a ticket open, leaves the row open, because the position is still live |
 
+### Entry Risk — broker, `.env` or the signal
+
+How much an entry risks is decided once, in `worker/gateways/risk_level.py`, before the entry guards. Highest priority first:
+
+| Priority | Source | In effect when |
+| --- | --- | --- |
+| 1 | The broker's `risk_level` (`/risk` in the Telegram bot) | it is 1–5; `0` is "default" |
+| 2 | `RISK_PERCENTAGE` (.env) | `USE_CUSTOM_RISK_PERCENTAGE=true` |
+| 3 | The signal: the book's own default | neither of the above |
+
+An entry may carry the same trade at other risks in `risk_levels`, keyed `"1"` to `"5"`, where level N risks N percent:
+
+```json
+"risk_percent": 4.0, "sl": 2329.5, "tp": 2345.0, "quantity": 8.0,
+"risk_levels": {
+  "1": { "price": 2334.5, "sl": 2332.0, "tp": 2339.75, "quantity": 4.0, "risk_percent": 1.0 }
+}
+```
+
+- **A whole percent from 1 to 5** replaces price, SL, TP and quantity with that level's. Guards, sizing, the stored position, the `TRADE` event and the messages all see those values.
+- **Any other percent (2.5), or a level the signal does not have**, keeps the book's SL and TP and changes the size alone. When a level was asked for, the entry message says it was missing.
+- **When the entry is sized from the payload's quantity** (below) and the level is missing, the broker's choice rescales that quantity by `percent / risk_percent`. `RISK_PERCENTAGE` never does so; the message then says that it was not applied.
+- **A level that is malformed**, states more risk than its number, has another set of targets than the entry, or a stop or target on the wrong side, counts as missing. It never refuses the signal.
+- An open position keeps the levels it was opened with. A `TP1` that is sized by its own `quantity` (`VOLUME_DECISION_ENABLED=false`) is multiplied by the ratio between the size opened and the size the signal asked for (`positions.quantity_scale`), so it closes the same share.
+- The broker's minimum lot is still a floor: on a small account the money at risk can exceed the level. `FOREX_MAX_RISK_RATIO` rejects such entries.
+- **A level wider than the book's own bracket outlives it.** When the book's bracket is hit, the strategy considers the trade closed and sends no exit for it. From then on such a position has its resting SL and TP, `/flat`, and the producer's `FLAT` when its market closes for the weekend.
+
 ### Entry Sizing Mode — `USE_ACCOUNT_EQUITY` vs `position.use_equity_sizing`
 
 An entry is sized in one of two ways: **equity sizing** (the worker computes the volume itself from risk % / SL against the account's *real* equity, and the payload's `quantity` is ignored) or **payload quantity** (the volume is `signal.quantity` as sent).
@@ -85,6 +112,25 @@ With the payload above, the worker executes against the SL/TP/quantity exactly a
 }
 ```
 
+## Exits that have to wait
+
+A strategy sends each exit once and then takes the position for closed. So `TP1`, `TP2`, `TP`, `SL`, `R_SL` and `FLAT` are written to [`pending_exits`](database.md#pending_exits--exits-not-carried-out-yet) before they are tried, bound to the `positions` row that is open at that moment, and deleted once settled (`worker/gateways/pending_exits.py`).
+
+| Situation | What happens |
+| --- | --- |
+| The platform is not connected | The exit waits, with one `Exit Waiting` message, and runs when the platform is back or after a restart |
+| Its position is closed by then, or another one is open instead | Nothing is sent; `Exit Not Needed` |
+| A full close is refused, fails or gets no answer | Tried again after 15 s, then 30, 60, 120, 240, 480 and every 600 s, until the position is closed. A new exit for the position cuts the pause short. The operator is told once; every attempt is in `position_logs` |
+| The platform cannot say what is open, so nothing was sent | Tried again after 30 s, `TP1` included |
+| `TP1` is refused, or the worker stopped while sending it | Not sent again: each `TP1` closes another part. The operator is told |
+| `BLOCK_SIGNAL` is on | Exits run all the same, those already waiting included. Skipped are the exit of an entry the block stopped and one no tracked position matches, see [the action](nats-admin.md#actions-block_signal--allow_signal) |
+| No tracked position matches | Tried once if the platform is connected. If not, it is not kept: logged as `FAILED` and reported as `Exit Not Executed` |
+
+- **There is no age limit.** The position it belongs to is still open, its strategy considers it closed and will not ask again. The 60-second limit on signals the *broker* replays stays: nothing ties those to a position. A late `TP1` behaves like any other: if the price has fallen back past the entry, the stop cannot be moved to breakeven and the rest of the position is closed as well.
+- **Order.** Exits of one position run in the order they arrived, and one that still waits holds back the later ones. Waiting exits run before a new entry.
+- **Entries never wait.** An entry that finds the platform disconnected is recorded as `REJECTED`.
+- **CRYPTO** has no connection to lose, but an exchange that does not answer is treated the same way.
+
 ## Signal-cycle notifications
 
 Two ids travel on every signal and they answer different questions:
@@ -103,9 +149,11 @@ Two ids travel on every signal and they answer different questions:
 Strategy: MT5_GOLD_M5_V1            │ (🟩 LONG / 🟥 SHORT, as in the broker's
 Signal: 9f2c4b7e18a3d605            │ message), which strategy and cycle, at
 Price: 2340.15 | Volume: 0.5 lot ⚙️ │ what price/size, with which levels, and
-SL: 2330 | TP1: 2350 | TP2: 2360    │ what the trade has booked so far
-Risk: 3% ⚙️ | Ticket: 778899        │ (summed over every close — omitted while
-Realized: +154.65 📈                ┘ nothing has closed yet).
+SL: 2330 | TP1: 2350 | TP2: 2360    │ its risk and who set it, and what the
+Risk: 3%, set by: Worker .env       │ trade has booked so far (summed over
+Book default: 4%                    │ every close — omitted while nothing
+Ticket: 778899                      │ has closed yet).
+Realized: +154.65 📈                ┘
 ----------------------------------
 📡 Actions                         ┐
 ----------------------------------  │ Box 2 — the timeline, one entry per

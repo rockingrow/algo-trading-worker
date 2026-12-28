@@ -5,17 +5,20 @@ shared `_process_message` algorithm runs identically regardless of market.
 """
 
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from helpers import make_signal
+from helpers import FakePlatformGateway, make_signal
 
 from worker.db.errors import PositionStoreUnavailableError
 from worker.gateways import processor as processor_module
 from worker.gateways import system_messages as system_module
 from worker.gateways.config import ExecutionConfig
-from worker.gateways.processor import BaseSignalProcessor, parse_strategy_subjects
+from worker.gateways.forex.executor import ForexExecutor
+from worker.gateways.market_strategy import ForexMarket
+from worker.gateways.processor import BaseSignalProcessor
 from worker.schemas.cycle_schema import CycleOutcomeEnum, CycleStatusEnum
 from worker.schemas.job_schema import (
   BLOCKING_ATTEMPT_OUTCOMES,
@@ -26,6 +29,12 @@ from worker.schemas.signal_schema import SignalActionEnum
 from worker.schemas.system_schema import SystemActionEnum
 from worker.schemas.trade_result import TradeFailureEnum
 from worker.settings import MAX_RETRY_TIMEOUT
+
+
+def fake_handler(**parts):
+  """A SignalHandler double that tracks no position, so an exit goes straight to
+  ``handle``. Exits of a tracked position are in test_pending_exits.py."""
+  return SimpleNamespace(**{"tracked_position": lambda sig: None, **parts})
 
 
 class FakePresenter:
@@ -60,12 +69,24 @@ class FakePresenter:
     return f"rejected:{reason}"
 
   @staticmethod
+  def exit_notice(signal, title, reason, footer):
+    return f"{title}:{signal.action.value}:{signal.symbol}:{reason}"
+
+  @staticmethod
   def admin_flat_closed(db_pos, result, footer):
     return "admin_flat"
 
   @staticmethod
   def signals_blocked(footer):
     return "signals_blocked"
+
+  @staticmethod
+  def risk_changed(settings_dict, footer):
+    return f"risk_changed:{settings_dict.get('risk_level')}"
+
+  @staticmethod
+  def strategies_changed(strategies, footer):
+    return f"STRATEGIES {strategies}"
 
   @staticmethod
   def signals_allowed(footer):
@@ -84,6 +105,10 @@ class FakeDb:
     self.rejected = []
     self.open_positions = []
     self.known_signal_ids = set()
+
+  def get_pending_exits(self, market_type):
+    # The queue itself is covered against the real store in test_pending_exits.py.
+    return []
 
   def log_position(self, **kw):
     kw.setdefault("attempt_outcome", AttemptOutcomeEnum.EXECUTED.value)
@@ -199,7 +224,7 @@ class FakeProcessor(BaseSignalProcessor):
       direct_notifier=SimpleNamespace(send_message=lambda m: None),
       cycle_notifier=self.cycle,
     )
-    self.handler = SimpleNamespace(handle=lambda sig: handle_result)
+    self.handler = fake_handler(handle=lambda sig: handle_result)
     self.settings = {}
     self.config = ExecutionConfig(
       volume_decision_enabled=True,
@@ -241,6 +266,9 @@ class FakeProcessor(BaseSignalProcessor):
     pass
 
   def _ensure_connected(self):
+    return self._connected
+
+  def _is_connected(self):
     return self._connected
 
   def _flat_match_key(self, pos):  # pragma: no cover - admin routing overridden below
@@ -346,9 +374,10 @@ def test_exit_signal_updates_status():
   assert proc.notifications == ["filled:SL:5"]
 
 
-def test_blocked_signals_are_skipped():
-  # BLOCK_SIGNAL sets _signals_blocked; every incoming signal is then skipped
-  # (no order, no DB write, no notification) until ALLOW_SIGNAL clears it.
+def test_blocked_entries_are_skipped():
+  # BLOCK_SIGNAL sets _signals_blocked; every new entry is then skipped (no order,
+  # no DB write, no notification) until ALLOW_SIGNAL clears it. The exits, which
+  # still run, are covered against the real store in test_pending_exits.py.
   result = {"success": True, "ticket": 555, "price": 30000.0, "volume": 0.02}
   proc = FakeProcessor(result)
   proc._signals_blocked = True
@@ -437,7 +466,7 @@ def _capturing_handler(proc, result):
   """Replace the handler with one that records the signals it was asked to
   execute, so a test can assert the broker path was (not) reached."""
   seen = []
-  proc.handler = SimpleNamespace(handle=lambda sig: seen.append(sig) or result)
+  proc.handler = fake_handler(handle=lambda sig: seen.append(sig) or result)
   return seen
 
 
@@ -683,7 +712,7 @@ def _quoting_handler(proc, quote, result):
   """Give the processor a handler whose market strategy reports *quote* as the
   live entry price, and record the signals it was asked to execute."""
   seen = []
-  proc.handler = SimpleNamespace(
+  proc.handler = fake_handler(
     handle=lambda sig: seen.append(sig) or result,
     strategy=SimpleNamespace(entry_price=lambda sig: quote),
   )
@@ -754,6 +783,87 @@ def test_entry_allowed_when_quote_is_close_to_the_signal():
   assert proc.notifications == ["filled:LONG:1"]
 
 
+def _risk_checking_handler(proc, check, result=None):
+  """A handler whose market answers the risk ceiling with *check*."""
+  seen = []
+  proc.handler = fake_handler(
+    handle=lambda sig: seen.append(sig) or (result or {"success": True}),
+    strategy=SimpleNamespace(
+      entry_price=lambda sig: 2000.0, entry_risk_rejection=check
+    ),
+  )
+  return seen
+
+
+def test_entry_over_the_risk_ceiling_is_recorded_as_rejected():
+  """Through the REJECTED path, not as a failed order: only that one writes the
+  row the CDC publishes, so the broker learns the account did not take it."""
+  proc = FakeProcessor({"success": True, "ticket": 1})
+  seen = _risk_checking_handler(proc, lambda sig: "2.0x the risk asked for")
+
+  proc._process_message(
+    NatsSubjectEnum.SIGNAL, make_signal(SignalActionEnum.LONG).model_dump_json()
+  )
+
+  assert seen == []
+  assert proc.db.inserted == []
+  assert [r["comment"] for r in proc.db.rejected] == ["2.0x the risk asked for"]
+  assert proc.notifications == ["order_rejected:LONG:2.0x the risk asked for"]
+
+
+def test_the_risk_ceiling_is_wired_from_the_setting_to_the_executor(config):
+  """The real market strategy and executor: 2% of 250 allows half the minimum
+  lot, so the same signal is placed with the ceiling off and rejected with it."""
+  for ratio, placed in ((0.0, 1), (1.5, 0)):
+    cfg = replace(config, capital=250.0, forex_max_risk_ratio=ratio)
+    gateway = FakePlatformGateway()
+    executor = ForexExecutor(
+      gateway=gateway, config=cfg, strategy_magic_map={"strat-1": 12345}
+    )
+    market = ForexMarket(executor, cfg)
+    proc = FakeProcessor({"success": True, "ticket": 1})
+    proc.handler = fake_handler(handle=market.entry, strategy=market)
+
+    proc._process_message(
+      NatsSubjectEnum.SIGNAL, make_signal(SignalActionEnum.LONG).model_dump_json()
+    )
+
+    assert len(gateway.placed) == placed
+    assert len(proc.db.rejected) == 1 - placed
+
+
+def test_entry_is_refused_when_the_risk_check_fails():
+  def check(sig):
+    raise RuntimeError("terminal gone")
+
+  proc = FakeProcessor({"success": True, "ticket": 1})
+  seen = _risk_checking_handler(proc, check)
+
+  proc._process_message(
+    NatsSubjectEnum.SIGNAL, make_signal(SignalActionEnum.LONG).model_dump_json()
+  )
+
+  assert seen == []
+  assert "risk check failed" in proc.db.rejected[0]["comment"]
+
+
+def test_exit_signal_is_not_gated_by_the_risk_ceiling():
+  def check(sig):
+    raise AssertionError("an exit must not be checked")
+
+  proc = FakeProcessor({"success": True, "ticket": 1})
+  seen = _risk_checking_handler(
+    proc, check, {"success": True, "ticket": 1, "price": 2050.0, "volume": 0.1}
+  )
+
+  proc._process_message(
+    NatsSubjectEnum.SIGNAL, make_signal(SignalActionEnum.TP2).model_dump_json()
+  )
+
+  assert len(seen) == 1
+  assert proc.db.rejected == []
+
+
 def test_exit_signal_not_gated_by_stale_guard():
   # An exit must always be executable, however far the market has run — a TP2
   # exit is *expected* to arrive with the price through the target.
@@ -802,7 +912,7 @@ def test_entry_proceeds_when_quote_lookup_raises():
   def _boom(_sig):
     raise RuntimeError("broker unreachable")
 
-  proc.handler = SimpleNamespace(
+  proc.handler = fake_handler(
     handle=lambda sig: {
       "success": True,
       "ticket": 1,
@@ -831,7 +941,7 @@ def test_cheaper_db_guards_run_before_the_quote_lookup():
     quote_calls.append(_sig)
     return 2000.0
 
-  proc.handler = SimpleNamespace(
+  proc.handler = fake_handler(
     handle=lambda sig: {"success": True},
     strategy=SimpleNamespace(entry_price=_quote),
   )
@@ -883,13 +993,7 @@ def test_admin_subject_routed_to_hook():
 
 def test_private_admin_subject_routed_to_hook():
   proc = FakeProcessor({"success": True})
-  # Give the worker a full identity so it has a private ADMIN subject:
-  # ADMIN.<market>.<gateway>.<account_id>.
-  proc._gateway_setting_key = "gateway"
-  proc.settings = {"gateway": "FAKE_GW"}
-  subject = proc._private_admin_subject
-  assert subject == "ADMIN.FAKE_MKT.FAKE_GW.ACC"
-  proc._process_message(subject, '{"action":"FLAT"}')
+  proc._process_message(NatsSubjectEnum.PRIVATE_ADMIN, '{"action":"FLAT"}')
   assert proc.admin_calls == [('{"action":"FLAT"}', True)]
   assert proc.db.logged == []  # not treated as a signal
 
@@ -1029,27 +1133,217 @@ def test_announce_worker_connected_ack_needs_no_dispatch():
 
   assert len(proc.publisher.requests) == 1
   subject, payload, timeout = proc.publisher.requests[0]
-  assert subject == NatsSubjectEnum.SYSTEM
+  assert subject == NatsSubjectEnum.HANDSHAKE
   import json as _json
 
   assert _json.loads(payload)["action"] == SystemActionEnum.WORKER_CONNECTED.value
   assert timeout == 5
 
 
-def test_announce_worker_connected_error_reply_logged_without_retry():
+_REFUSED = (
+  '{"action":"WORKER_CONNECTED_ERROR","timestamp":"2026-06-30T00:00:00+00:00",'
+  '"account_id":"FAKE_MKT-FAKE_GW-acct-1","reason":"key in use"}'
+)
+_ACCEPTED = (
+  '{"action":"WORKER_CONNECTED_ACK","timestamp":"2026-06-30T00:00:00+00:00",'
+  '"account_id":"FAKE_MKT-FAKE_GW-acct-1"}'
+)
+
+
+class FakeTimer:
+  """Stands in for ``threading.Timer``: a test decides when the time is up."""
+
+  started: list["FakeTimer"] = []
+
+  def __init__(self, interval, function):
+    self.interval, self.function = interval, function
+    self.cancelled = False
+
+  def start(self):
+    FakeTimer.started.append(self)
+
+  def cancel(self):
+    self.cancelled = True
+
+
+@pytest.fixture(autouse=True)
+def _timers(monkeypatch):
+  FakeTimer.started = []
+  monkeypatch.setattr(system_module.threading, "Timer", FakeTimer)
+  return FakeTimer.started
+
+
+def _handled(proc) -> list[SignalActionEnum]:
+  """The actions that reach the handler from here on."""
+  handled = []
+
+  def handle(signal):
+    handled.append(signal.action)
+    return {"success": True, "ticket": 1, "price": 1.0, "volume": 0.1}
+
+  proc.handler = fake_handler(handle=handle)
+  return handled
+
+
+def test_a_worker_the_broker_refused_does_nothing_that_is_not_its_own(_timers):
+  """Its key may belong to another account, whose signals it then receives. On an
+  exchange a FLAT closes whatever is open on the symbol."""
   proc = _connected_proc()
-  proc.publisher = FakePublisher(
-    [
-      '{"action":"WORKER_CONNECTED_ERROR","timestamp":"2026-06-30T00:00:00+00:00",'
-      '"account_id":"FAKE_MKT-FAKE_GW-acct-1","reason":"missing settings"}'
-    ]
+  proc._live_positions_carry_strategy = False
+  handled = _handled(proc)
+  proc.publisher = FakePublisher([_REFUSED])
+  proc._announce_worker_connected()
+
+  assert len(proc.publisher.requests) == 1 and len(_timers) == 1
+  exits = (SignalActionEnum.FLAT, SignalActionEnum.SL)
+  for action in (SignalActionEnum.LONG, *exits):
+    proc._process_signal(make_signal(action))
+  # Left unrecorded, so that a replay may still execute them.
+  assert handled == [] and proc.db.logged == []
+
+  signal = make_signal(SignalActionEnum.LONG)
+  proc.db.open_positions = [{"strategy": signal.strategy, "symbol": signal.symbol}]
+  for action in (SignalActionEnum.LONG, *exits):
+    proc._process_signal(make_signal(action))
+  assert handled == list(exits)
+
+
+def test_a_refused_worker_told_apart_by_magic_numbers_waits_for_them(_timers):
+  proc = _connected_proc()
+  handled = _handled(proc)
+  proc.publisher = FakePublisher([_REFUSED])
+  proc._announce_worker_connected()
+  signal = make_signal(SignalActionEnum.FLAT)
+  proc.db.open_positions = [{"strategy": signal.strategy, "symbol": signal.symbol}]
+
+  proc._process_signal(signal)
+  assert handled == [] and proc.db.logged == [] and proc.mgmt_notifications == []
+
+
+def test_a_refused_worker_asks_again_and_trades_once_accepted(_timers, monkeypatch):
+  proc = _connected_proc()
+  handled = _handled(proc)
+  said = []
+  monkeypatch.setattr(
+    system_module.log, "error", lambda msg, *a: said.append(("error", msg % a))
+  )
+  monkeypatch.setattr(
+    system_module.log, "warning", lambda msg, *a: said.append(("warning", msg % a))
+  )
+  proc.publisher = FakePublisher([_REFUSED, _REFUSED, "not json", _ACCEPTED])
+  proc._announce_worker_connected()
+  for attempt in range(3):
+    assert len(_timers) == attempt + 1
+    _timers[attempt].function()
+
+  assert len(proc.publisher.requests) == 4 and len(_timers) == 3
+  proc._process_signal(make_signal(SignalActionEnum.LONG))
+  assert handled == [SignalActionEnum.LONG]
+  # ERROR lines reach the operator's chat: one per reason, not one per attempt.
+  assert [level for level, text in said if "key in use" in text] == ["error", "warning"]
+
+
+def test_a_worker_configured_before_keeps_trading_while_it_asks_again(_timers):
+  proc = _connected_proc()
+  handled = _handled(proc)
+  proc.publisher = FakePublisher([_ACCEPTED, _REFUSED])
+  proc._announce_worker_connected()
+  proc._announce_worker_connected()  # a reconnect
+
+  assert len(_timers) == 1
+  proc._process_signal(make_signal(SignalActionEnum.LONG))
+  assert handled == [SignalActionEnum.LONG]
+
+
+def test_jobs_wait_until_the_broker_accepts_the_worker(monkeypatch):
+  """The reconciler of a worker without magic numbers books live positions as
+  closed, and the broker drops the reports of a key it refused."""
+  proc = _connected_proc()
+  started = []
+  monkeypatch.setattr(proc, "_start_jobs", started.append)
+  proc.publisher = FakePublisher([_REFUSED, _ACCEPTED, _ACCEPTED])
+  proc._announce_worker_connected()
+  proc.start_market_jobs("stop")
+  assert started == []
+
+  proc._announce_worker_connected()
+  proc._announce_worker_connected()  # a later reconnect starts nothing twice
+  assert started == ["stop"]
+
+
+def test_jobs_start_at_once_for_an_accepted_worker(monkeypatch):
+  proc = _connected_proc()
+  started = []
+  monkeypatch.setattr(proc, "_start_jobs", started.append)
+  proc.publisher = FakePublisher([_ACCEPTED])
+  proc._announce_worker_connected()
+  proc.start_market_jobs("stop")
+
+  assert started == ["stop"]
+
+
+def test_an_answer_that_fails_half_way_is_asked_for_again(monkeypatch, _timers):
+  """Jobs started without the magic numbers would book live positions as closed."""
+  proc = _connected_proc()
+  started = []
+  monkeypatch.setattr(proc, "_start_jobs", started.append)
+  proc.start_market_jobs("stop")
+  footers = iter([RuntimeError("terminal busy"), "FOOTER"])
+
+  def footer():
+    answer = next(footers)
+    if isinstance(answer, Exception):
+      raise answer
+    return answer
+
+  proc._account_footer = footer
+  answer = _ack_payload(settings={"signal_blocked": True}, strategy_magic_map={"A": 1})
+  proc.publisher = FakePublisher([answer, answer])
+  proc._announce_worker_connected()
+  assert started == [] and proc._configured is False
+  assert "strategy_magic_map" not in proc.settings
+
+  _timers[-1].function()
+  assert started == ["stop"] and len(_timers) == 1
+  assert proc.settings["strategy_magic_map"] == {"A": 1}
+
+
+def test_an_answer_without_magic_numbers_leaves_those_of_open_positions():
+  proc = _magic_map_proc()
+  proc.db.open_positions = [_magic_row("MT5_GOLD", 1)]
+  proc.publisher = FakePublisher([_ACCEPTED])
+  proc._announce_worker_connected()
+
+  assert proc._configured and proc.executor_magic_maps == [{"MT5_GOLD": 1}]
+
+
+def test_jobs_that_cannot_start_end_the_worker(monkeypatch):
+  """The watchdog then starts a new one; untracked trading is the alternative."""
+  proc = _connected_proc()
+
+  def fail(stop_event):
+    raise RuntimeError("can't start new thread")
+
+  monkeypatch.setattr(proc, "_start_jobs", fail)
+  closed = []
+  proc.start_market_jobs("stop")
+  proc.publisher = FakePublisher([_ACCEPTED])
+  proc.subscriber = SimpleNamespace(
+    wait_subscribed=lambda timeout: True, close=lambda: closed.append(True)
   )
   proc._announce_worker_connected()
 
-  # The broker responded (not a timeout) — a config problem on its side isn't
-  # fixed by retrying, so the handshake attempt ends here, logged for an operator.
-  assert len(proc.publisher.requests) == 1
-  assert "strategy_magic_map" not in proc.settings  # nothing applied
+  assert closed == [True]
+
+
+def test_stopping_the_worker_stops_the_asking(_timers):
+  proc = _connected_proc()
+  proc.publisher = FakePublisher([_REFUSED])
+  proc._announce_worker_connected()
+  proc.publisher = None
+  proc.shutdown()
+
+  assert _timers[0].cancelled
 
 
 def test_announce_worker_connected_retries_with_backoff_on_timeout(monkeypatch):
@@ -1151,13 +1445,20 @@ def test_malformed_json_signal_is_dropped_without_notification():
   assert proc.notifications == []
 
 
-def test_not_connected_short_circuits():
+def test_an_entry_while_disconnected_is_rejected_by_name():
+  """It used to vanish: no row, no TRADE report, and a notice that named nothing."""
   proc = FakeProcessor({"success": True}, connected=False)
   proc._process_message(
-    NatsSubjectEnum.SIGNAL, make_signal(SignalActionEnum.LONG).model_dump_json()
+    NatsSubjectEnum.SIGNAL,
+    make_signal(SignalActionEnum.LONG, signal_id="sig-1").model_dump_json(),
   )
-  assert proc.db.logged == []
-  assert proc.notifications == []
+  assert proc.db.inserted == []
+  (row,) = proc.db.rejected
+  assert row["signal_id"] == "sig-1" and "not connected" in row["comment"]
+  # FAILED: the broker may send it again while it is still fresh.
+  assert [r["attempt_outcome"] for r in proc.db.logged] == ["FAILED"]
+  (message,) = proc.notifications
+  assert message.startswith("order_rejected:LONG:XAUUSD LONG rejected")
 
 
 def test_malformed_json_ignored():
@@ -1174,7 +1475,7 @@ def _capture_signal_processor():
   result = {"success": True, "ticket": 1, "price": 66000.0, "volume": 0.5}
   proc = FakeProcessor(result)
   seen = []
-  proc.handler = SimpleNamespace(handle=lambda sig: seen.append(sig) or result)
+  proc.handler = fake_handler(handle=lambda sig: seen.append(sig) or result)
   return proc, seen
 
 
@@ -1215,53 +1516,17 @@ def test_non_scale_position_signal_is_untouched():
   assert seen[0].scale_quantity_factor() == 1.0
 
 
-# ── Strategy subject parsing / WORKER_CONNECTED strategies ─────────────────── #
+# ── WORKER_CONNECTED ───────────────────────────────────────────────────────── #
 
 
-def test_parse_strategy_subjects_keeps_only_strategy_names():
-  # Control subjects (ADMIN/SYSTEM/SIGNAL/TRADE) are filtered out; blank and
-  # duplicate entries are dropped; order of first occurrence is preserved.
-  assert parse_strategy_subjects(
-    "MT5_GOLD,ADMIN,MT5_FX, ,MT5_GOLD,SYSTEM,CRYPTO_ETH"
-  ) == [
-    "MT5_GOLD",
-    "MT5_FX",
-    "CRYPTO_ETH",
-  ]
-
-
-def test_parse_strategy_subjects_empty_string_returns_empty_list():
-  assert parse_strategy_subjects("") == []
-  assert parse_strategy_subjects("  ,  , ") == []
-
-
-def test_worker_connected_payload_includes_strategies_from_settings():
-  proc = FakeProcessor({"success": True})
-  proc.settings = {
-    "account_id": "FAKE_MKT-FAKE_GW-acct-1",
-    "gw_key": "FAKE_GW",
-    "nats_subjects": "MT5_GOLD,MT5_FX,ADMIN,SYSTEM",
-  }
-  proc._gateway_setting_key = "gw_key"
-
-  import json as _json
-
-  payload = _json.loads(proc._worker_connected_payload())
-  # The subscribed strategies (nats_subjects minus control subjects) are shipped
-  # so the broker knows which strategies' recent signals to include in a
-  # replay in the ACK for this worker.
-  assert payload["strategies"] == ["MT5_GOLD", "MT5_FX"]
-
-
-def test_worker_connected_payload_strategies_defaults_to_empty_when_unset():
+def test_worker_connected_leaves_the_strategies_to_the_broker():
   proc = FakeProcessor({"success": True})
   proc.settings = {"account_id": "FAKE_MKT-FAKE_GW-acct-1", "gw_key": "FAKE_GW"}
   proc._gateway_setting_key = "gw_key"
 
   import json as _json
 
-  payload = _json.loads(proc._worker_connected_payload())
-  assert payload["strategies"] == []
+  assert "strategies" not in _json.loads(proc._worker_connected_payload())
 
 
 # ── WORKER_CONNECTED_ACK payload ───────────────────────────────────────────── #
@@ -1460,7 +1725,7 @@ def test_retry_signals_handles_batch_of_ten_mixed_signals():
       raise RuntimeError("broker unreachable")
     return {"success": True, "ticket": 1, "price": 2000.0, "volume": 0.1}
 
-  proc.handler = SimpleNamespace(handle=handle)
+  proc.handler = fake_handler(handle=handle)
 
   _replay(proc, signals)
 
@@ -1478,13 +1743,12 @@ def test_retry_signals_handles_batch_of_ten_mixed_signals():
 # ── ACK: strategy_magic_map ────────────────────────────────────────────────── #
 
 
-def _magic_map_proc(nats_subjects="MT5_GOLD,MT5_FX,ADMIN,SYSTEM"):
+def _magic_map_proc():
   """A connected FakeProcessor that records every executor-refresh call."""
   proc = FakeProcessor({"success": True})
   proc.settings = {
     "account_id": "FAKE_MKT-FAKE_GW-acct-1",
     "gw_key": "FAKE_GW",
-    "nats_subjects": nats_subjects,
   }
   proc._gateway_setting_key = "gw_key"
   proc.subscriber = None
@@ -1515,16 +1779,115 @@ def test_strategy_magic_map_stored_in_settings_and_propagated_to_executor():
   assert proc.executor_magic_maps == [{"MT5_GOLD": 20260409, "MT5_FX": 20260410}]
 
 
-def test_strategy_magic_map_filters_to_subscribed_strategies():
-  # Only entries for strategies in NATS_SUBJECTS are kept — a magic for a
-  # strategy this worker does not subscribe to is ignored, so both settings and
-  # the executor see just the subscribed subset.
-  proc = _magic_map_proc(nats_subjects="MT5_GOLD,ADMIN,SYSTEM")
+def _strategies_update(strategies, magic_map=None, account="FAKE_MKT-FAKE_GW-acct-1"):
+  import json as _json
 
-  _push_magic_map(proc, {"MT5_GOLD": 20260409, "MT5_OTHER": 999})
+  body = {
+    "action": "WORKER_STRATEGIES_UPDATE",
+    "account_id": account,
+    "strategies": strategies,
+  }
+  if magic_map is not None:
+    body["strategy_magic_map"] = magic_map
+  return _json.dumps(body)
 
-  assert proc.settings["strategy_magic_map"] == {"MT5_GOLD": 20260409}
-  assert proc.executor_magic_maps == [{"MT5_GOLD": 20260409}]
+
+@pytest.mark.parametrize(
+  ("strategies", "magic_map"),
+  [
+    (["MT5_GOLD", "MT5_FX"], {"MT5_GOLD": 1, "MT5_FX": 2}),  # one more
+    (["MT5_FX"], {"MT5_FX": 2}),  # another one
+    ([], {}),  # none left
+    (None, {"MT5_GOLD": 1, "MT5_FX": 2, "MT5_NEW": 3}),  # all of them
+  ],
+)
+def test_strategies_can_change_while_the_worker_runs(strategies, magic_map):
+  proc = _magic_map_proc()
+  _push_magic_map(proc, {"MT5_GOLD": 1})
+  live = proc.settings["strategy_magic_map"]
+
+  proc._process_message(
+    NatsSubjectEnum.SYSTEM, _strategies_update(strategies, magic_map)
+  )
+
+  # The same dict: PositionCDC was given it before the change.
+  assert live is proc.settings["strategy_magic_map"] and live == magic_map
+  assert proc.executor_magic_maps[-1] == magic_map
+
+
+def test_new_magic_numbers_alone_are_not_announced_as_new_strategies():
+  proc = _magic_map_proc()
+  proc._process_message(
+    NatsSubjectEnum.SYSTEM, _strategies_update(["MT5_GOLD"], {"MT5_GOLD": 1})
+  )
+  told = len(proc.notifications)
+  proc._process_message(
+    NatsSubjectEnum.SYSTEM, _strategies_update(["MT5_GOLD"], {"MT5_GOLD": 5})
+  )
+
+  assert proc.settings["strategy_magic_map"] == {"MT5_GOLD": 5}
+  assert told == 1 and len(proc.notifications) == told
+
+
+def _magic_row(strategy, magic):
+  return {"id": 1, "strategy": strategy, "strategy_code": magic}
+
+
+@pytest.mark.parametrize(
+  "pushed", [{}, {"MT5_GOLD": 5}], ids=["strategy taken away", "another number"]
+)
+@pytest.mark.parametrize("restarted", [False, True])
+def test_an_open_position_keeps_the_magic_it_was_opened_under(pushed, restarted):
+  proc = _magic_map_proc()
+  if not restarted:
+    _push_magic_map(proc, {"MT5_GOLD": 1, "MT5_FX": 2})
+  proc.db.open_positions = [_magic_row("MT5_GOLD", 1)]
+
+  proc._process_message(NatsSubjectEnum.SYSTEM, _strategies_update([], pushed))
+  assert proc.settings["strategy_magic_map"] == {"MT5_GOLD": 1}
+  assert proc.executor_magic_maps[-1] == {"MT5_GOLD": 1}
+
+  # Closed meanwhile: the broker's map is in force before the next signal runs.
+  proc.db.open_positions = []
+  proc._process_signal(make_signal(SignalActionEnum.LONG))
+  assert proc.settings["strategy_magic_map"] == pushed
+
+
+def test_a_magic_still_in_use_is_not_given_to_another_strategy():
+  """They could close each other's positions."""
+  proc = _magic_map_proc()
+  _push_magic_map(proc, {"MT5_GOLD": 1})
+  proc.db.open_positions = [_magic_row("MT5_GOLD", 1)]
+  swapped = {"MT5_GOLD": 2, "MT5_FX": 1}
+
+  proc._process_message(NatsSubjectEnum.SYSTEM, _strategies_update(None, swapped))
+  assert proc.settings["strategy_magic_map"] == {"MT5_GOLD": 1}
+  # Whoever reads the alert must not go looking for a missing map entry.
+  why = proc._unknown_strategy_reason("MT5_FX")
+  assert "magic number 1" in why and "MT5_GOLD" in why
+  assert "no strategy_magic_map entry" in proc._unknown_strategy_reason("MT5_NEW")
+
+  proc.db.open_positions = []
+  proc._process_signal(make_signal(SignalActionEnum.LONG))
+  assert proc.settings["strategy_magic_map"] == swapped
+
+
+def test_a_strategies_update_for_another_worker_changes_nothing():
+  proc = _magic_map_proc()
+  _push_magic_map(proc, {"MT5_GOLD": 1})
+  proc._process_message(
+    NatsSubjectEnum.SYSTEM, _strategies_update([], {}, account="FAKE_MKT-FAKE_GW-other")
+  )
+  assert proc.settings["strategy_magic_map"] == {"MT5_GOLD": 1}
+
+
+def test_a_broken_strategies_update_keeps_the_magics():
+  proc = _magic_map_proc()
+  _push_magic_map(proc, {"MT5_GOLD": 1})
+  proc._process_message(
+    NatsSubjectEnum.SYSTEM, _strategies_update("MT5_FX", {"MT5_FX": "x"})
+  )
+  assert proc.settings["strategy_magic_map"] == {"MT5_GOLD": 1}
 
 
 def test_strategy_magic_map_empty_clears():
@@ -1576,7 +1939,6 @@ def test_ack_applies_every_config_section_before_replaying_signals():
   proc.settings = {
     "account_id": "FAKE_MKT-FAKE_GW-acct-1",
     "gw_key": "FAKE_GW",
-    "nats_subjects": "MT5_GOLD,ADMIN,SYSTEM",
   }
   proc._gateway_setting_key = "gw_key"
   proc.subscriber = None
@@ -1937,7 +2299,6 @@ def _gated_proc(blocked_reason):
   proc.settings = {
     "account_id": "FAKE_MKT-FAKE_GW-acct-1",
     "gw_key": "FAKE_GW",
-    "nats_subjects": "MT5_GOLD,ADMIN,SYSTEM",
   }
   proc._gateway_setting_key = "gw_key"
   proc.subscriber = None
@@ -1980,7 +2341,6 @@ def test_replay_gate_is_checked_after_every_config_section_is_applied():
   proc.settings = {
     "account_id": "FAKE_MKT-FAKE_GW-acct-1",
     "gw_key": "FAKE_GW",
-    "nats_subjects": "MT5_GOLD,ADMIN,SYSTEM",
   }
   proc._gateway_setting_key = "gw_key"
   proc.subscriber = None
@@ -2153,7 +2513,7 @@ def test_ack_magic_map_keeps_the_parseable_entries():
   """A corrupt magic for one strategy costs that strategy only. Its own signals
   are then rejected loudly by the unknown-strategy guard, which is a far better
   failure than every strategy losing its magic at once."""
-  proc = _magic_map_proc(nats_subjects="MT5_GOLD,MT5_FX,ADMIN,SYSTEM")
+  proc = _magic_map_proc()
 
   _push_magic_map(proc, {"MT5_GOLD": 20260409, "MT5_FX": "not-an-int"})
 
@@ -2625,7 +2985,7 @@ def test_a_failed_signal_stays_retryable():
   raw = make_signal(SignalActionEnum.SL, signal_id="sig-2").model_dump_json()
 
   proc._process_message(NatsSubjectEnum.SIGNAL, raw)
-  proc.handler = SimpleNamespace(
+  proc.handler = fake_handler(
     handle=lambda sig: {"success": True, "ticket": 9, "source_ticket": 5}
   )
   proc._process_message(NatsSubjectEnum.SIGNAL, raw)
@@ -2690,7 +3050,7 @@ def test_signal_with_positions_unavailable_is_reported_failed_not_guessed():
   def _raise(signal):
     raise PositionsUnavailableError("terminal offline")
 
-  proc.handler = SimpleNamespace(handle=_raise)
+  proc.handler = fake_handler(handle=_raise)
   proc._process_message(
     NatsSubjectEnum.SIGNAL, make_signal(SignalActionEnum.SL).model_dump_json()
   )
@@ -2769,7 +3129,7 @@ def test_entry_fails_closed_when_the_guards_cannot_read_the_store():
   signal recorded as FAILED so it stays retryable."""
   sent = []
   proc = FakeProcessor({"success": True, "ticket": 555})
-  proc.handler = SimpleNamespace(handle=lambda sig: sent.append(sig))
+  proc.handler = fake_handler(handle=lambda sig: sent.append(sig))
   proc.db.get_open_positions_for_flat = _unreadable
   signal = make_signal(SignalActionEnum.LONG)
 
@@ -2792,7 +3152,7 @@ def test_signal_fails_when_the_handler_cannot_read_the_store():
     raise PositionStoreUnavailableError("database is locked")
 
   proc = FakeProcessor({"success": True})
-  proc.handler = SimpleNamespace(handle=handle)
+  proc.handler = fake_handler(handle=handle)
 
   proc._process_message(
     NatsSubjectEnum.SIGNAL, make_signal(SignalActionEnum.SL).model_dump_json()
@@ -2812,7 +3172,7 @@ def test_the_attempt_is_recorded_before_the_broker_is_called():
   position twice. The row must already exist when the handler runs."""
   seen = []
   proc = FakeProcessor({"success": True, "ticket": 555})
-  proc.handler = SimpleNamespace(
+  proc.handler = fake_handler(
     handle=lambda sig: (
       seen.append([r["attempt_outcome"] for r in proc.db.logged]),
       {"success": True, "ticket": 555},
@@ -2833,7 +3193,7 @@ def test_nothing_is_sent_when_the_attempt_cannot_be_recorded():
   must not go out at all."""
   sent = []
   proc = FakeProcessor({"success": True, "ticket": 555})
-  proc.handler = SimpleNamespace(handle=lambda sig: sent.append(sig))
+  proc.handler = fake_handler(handle=lambda sig: sent.append(sig))
   proc.db.begin_signal_attempt = _unreadable
 
   proc._process_message(
@@ -2882,7 +3242,7 @@ def test_a_signal_is_not_re_executed_after_a_restart():
   # A brand-new processor over the same store is what a restart looks like.
   sent = []
   after_restart = FakeProcessor({"success": True, "ticket": 777}, db=store)
-  after_restart.handler = SimpleNamespace(handle=lambda sig: sent.append(sig))
+  after_restart.handler = fake_handler(handle=lambda sig: sent.append(sig))
   after_restart._process_message(NatsSubjectEnum.SIGNAL, raw)
 
   assert sent == []
@@ -3047,7 +3407,7 @@ def test_an_entry_fails_closed_when_the_dedup_lookup_is_unreadable():
   leaves nothing for them to see."""
   sent = []
   proc = FakeProcessor({"success": True, "ticket": 555})
-  proc.handler = SimpleNamespace(handle=lambda sig: sent.append(sig))
+  proc.handler = fake_handler(handle=lambda sig: sent.append(sig))
   proc.db.signal_exists = _unreadable
 
   proc._process_message(
@@ -3061,3 +3421,154 @@ def test_an_entry_fails_closed_when_the_dedup_lookup_is_unreadable():
   assert proc.db.logged[0]["attempt_outcome"] == AttemptOutcomeEnum.FAILED.value
   assert "Dedup lookup unavailable" in proc.db.logged[0]["comment"]
   assert proc.mgmt_notifications  # the operator is told
+
+
+def test_both_nats_connections_repeat_the_handshake_when_replaced(monkeypatch):
+  """The broker replays what a worker missed only when it announces itself."""
+  built = {}
+
+  def connection(name):
+    def build(**kwargs):
+      built[name] = kwargs
+      return SimpleNamespace(connect=lambda: None)
+
+    return build
+
+  monkeypatch.setattr(processor_module, "NATSSubscriber", connection("subscriber"))
+  monkeypatch.setattr(processor_module, "NATSPublisher", connection("publisher"))
+  proc = FakeProcessor({"success": True})
+  proc.settings = {
+    "nats_url": "nats://x",
+    "nats_user": "w1",
+    "nats_token": SimpleNamespace(get_secret_value=lambda: "key"),
+  }
+  proc.ctx.nats_enqueue = None
+  proc.cycle.bind_footer = lambda footer: None
+  monkeypatch.setattr(proc, "_announce_worker_connected", lambda: None)
+
+  assert proc.connect()
+  assert built["subscriber"]["on_resubscribed"] is proc._announce_worker_connected
+  assert built["publisher"]["on_reconnect"] is proc._announce_worker_connected
+
+
+# ── risk_level: the owner's /risk, pushed by the broker ───────────────────── #
+
+
+def _risk_levels():
+  return {
+    "1": {"quantity": 5, "sl": 1995.0, "tp1": 2010.0, "tp2": 2025.0, "risk_percent": 1}
+  }
+
+
+def test_risk_level_from_the_ack_and_back_to_default():
+  proc = _settings_proc()
+  proc.publisher = FakePublisher([_ack_payload(settings={"risk_level": 2})])
+  proc._announce_worker_connected()
+  assert proc.settings["risk_level"] == 2
+  # The startup message is about to say it, so no second message.
+  assert proc.notifications == []
+
+  proc._startup_announced = True
+  proc._handle_system_message(_settings_update_payload({"risk_level": 0}))
+  assert proc.settings["risk_level"] == 0
+  assert proc.notifications == ["risk_changed:0"]
+
+  proc._handle_system_message(_settings_update_payload({"risk_level": 0}))
+  assert len(proc.notifications) == 1
+
+
+@pytest.mark.parametrize("bad", [6, -1, "high", 1.5])
+def test_an_invalid_risk_level_costs_only_itself(bad):
+  proc = _settings_proc()
+  proc.settings["risk_level"] = 2
+  proc._handle_system_message(
+    _settings_update_payload({"risk_level": bad, "max_open_orders": 3})
+  )
+  assert proc.settings["risk_level"] == 2
+  assert proc.settings["max_open_orders"] == 3
+
+
+def test_a_push_without_risk_level_leaves_it_as_it_is():
+  proc = _settings_proc()
+  proc.settings["risk_level"] = 2
+  proc._handle_system_message(_settings_update_payload({"max_open_orders": 3}))
+  assert proc.settings["risk_level"] == 2
+
+
+def test_the_chosen_level_reaches_guards_handler_database_and_message():
+  proc = _settings_proc()
+  proc.settings["risk_level"] = 1
+  handled, judged = [], []
+  proc.handler = fake_handler(
+    handle=lambda sig: (
+      handled.append(sig) or {"success": True, "ticket": 9, "price": 2000.0}
+    )
+  )
+  proc._entry_rejection = lambda sig: judged.append(sig)
+  proc._process_signal(
+    _fresh_signal(
+      SignalActionEnum.LONG,
+      signal_uxid="9F2C4B7E18A3D605",
+      risk_percent=4.0,
+      risk_levels=_risk_levels(),
+    )
+  )
+
+  assert judged[0].sl == handled[0].sl == 1995.0
+  assert '"sl":1995.0' in proc.db.inserted[0]["message"]
+  event = proc.cycle.recorded[0][3]
+  assert (event.sl, event.risk_percent, event.risk_level) == (1995.0, 1, 1)
+  assert (event.risk_source, event.risk_book_percent) == ("BROKER", 4.0)
+
+
+def test_an_exit_is_not_touched_by_the_risk_level():
+  proc = _settings_proc()
+  proc.settings["risk_level"] = 1
+  handled = []
+  proc.handler = fake_handler(
+    handle=lambda sig: handled.append(sig) or {"success": True, "ticket": 9}
+  )
+  signal = _fresh_signal(SignalActionEnum.TP1, signal_uxid="9F2C4B7E18A3D605")
+  proc._process_signal(signal)
+  assert handled == [signal]
+  assert proc.cycle.recorded[0][3].risk_source is None
+
+
+def test_a_level_that_arrives_after_the_startup_message_is_announced():
+  """The broker refused the first handshake: the startup message went out with
+  the default, and only the retry brought the level."""
+  proc = _settings_proc()
+  proc._footer = "footer"
+  proc.presenter = type(
+    "Presenter",
+    (type(proc).presenter,),
+    {"startup": staticmethod(lambda settings, footer: "startup")},
+  )
+  proc.send_startup_notification()
+  proc.notifications.clear()
+
+  proc.publisher = FakePublisher([_ack_payload(settings={"risk_level": 5})])
+  proc._announce_worker_connected()
+
+  assert "risk_changed:5" in proc.notifications
+
+
+def test_the_stored_position_carries_the_scale_of_its_entry():
+  proc = _settings_proc()
+  proc.settings["risk_level"] = 1
+  proc.handler = fake_handler(
+    handle=lambda sig: {"success": True, "ticket": 9, "price": 2000.0}
+  )
+  proc._entry_rejection = lambda sig: None
+  proc._process_signal(
+    _fresh_signal(
+      SignalActionEnum.LONG,
+      signal_uxid="9F2C4B7E18A3D605",
+      quantity=9,
+      risk_percent=4.0,
+      risk_levels=_risk_levels(),
+    ),
+    lambda: True,
+  )
+  (row,) = proc.ctx.db_service.inserted
+  assert row["quantity_scale"] == pytest.approx(5 / 9)

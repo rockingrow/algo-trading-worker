@@ -11,7 +11,9 @@ from pydantic import SecretStr, ValidationError
 from worker.settings import (
   CryptoExchangeEnum,
   ForexPlatformEnum,
+  ForexSettings,
   MarketTypeEnum,
+  NatsSettings,
   Settings,
 )
 
@@ -21,8 +23,8 @@ from worker.settings import (
 _LEGACY_FLAT_KEYS = {
   "notification_mode",
   "nats_url",
+  "nats_user",
   "nats_token",
-  "nats_subjects",
   "market_type",
   "account_id",
   "forex_platform",
@@ -34,6 +36,8 @@ _LEGACY_FLAT_KEYS = {
   "forex_allow_multi_strategy_per_symbol",
   "forex_allow_multi_positions_per_symbol",
   "forex_hedge_mode",
+  "forex_max_risk_ratio",
+  "forex_weekend_trading",
   "crypto_exchange",
   "crypto_quote_asset",
   "crypto_api_key",
@@ -74,8 +78,6 @@ _LEGACY_FLAT_KEYS = {
   "log_level",
   "app_host",
   "app_port",
-  "broker_api_url",
-  "broker_api_key",
 }
 
 
@@ -266,3 +268,59 @@ def test_multi_positions_defaults_to_off(monkeypatch):
   s = Settings(_env_file=None)
   assert s.forex.allow_multi_positions_per_symbol is False
   assert s.forex.hedge_mode is False
+
+
+# ── FOREX_MAX_RISK_RATIO ──────────────────────────────────────────────────── #
+
+
+@pytest.mark.parametrize("raw, expected", [("0", 0.0), ("1", 1.0), ("1.5", 1.5)])
+def test_max_risk_ratio_accepts_off_or_a_multiple(monkeypatch, raw, expected):
+  _forex_env(monkeypatch)
+  monkeypatch.setenv("FOREX_MAX_RISK_RATIO", raw)
+  settings = Settings(_env_file=None)
+  assert settings.flat_dump()["forex_max_risk_ratio"] == expected
+
+
+@pytest.mark.parametrize("raw", ["0.5", "-1", "nan", "inf"])
+def test_max_risk_ratio_rejects_a_value_that_would_refuse_every_entry(monkeypatch, raw):
+  """Below 1, an entry sized exactly as intended would already be over it."""
+  _forex_env(monkeypatch)
+  monkeypatch.setenv("FOREX_MAX_RISK_RATIO", raw)
+  with pytest.raises(ValidationError, match="FOREX_MAX_RISK_RATIO"):
+    Settings(_env_file=None)
+
+
+# ── FOREX_WEEKEND_TRADING ─────────────────────────────────────────────────── #
+
+
+def test_weekend_trading_defaults_to_off(monkeypatch):
+  # The group itself, so a local .env that turns the setting on is not read.
+  monkeypatch.delenv("FOREX_WEEKEND_TRADING", raising=False)
+  assert ForexSettings(_env_file=None).weekend_trading is False
+
+
+def test_weekend_trading_reaches_the_child_process_dict(monkeypatch):
+  _forex_env(monkeypatch)
+  monkeypatch.setenv("FOREX_WEEKEND_TRADING", "true")
+  assert Settings(_env_file=None).flat_dump()["forex_weekend_trading"] is True
+
+
+@pytest.mark.parametrize(
+  ("name", "value"),
+  [
+    ("NATS_USER", ""),
+    ("NATS_USER", "Tung"),
+    ("NATS_USER", "tung.1"),
+    ("NATS_USER", ">"),
+    ("NATS_TOKEN", ""),
+  ],
+)
+def test_a_login_that_cannot_work_stops_the_worker_at_startup(monkeypatch, name, value):
+  monkeypatch.setenv(name, value)
+  with pytest.raises(ValidationError, match="operator gave you"):
+    NatsSettings(_env_file=None)
+
+
+def test_a_leftover_subject_list_is_ignored(monkeypatch):
+  monkeypatch.setenv("NATS_SUBJECTS", "MT5_GOLD,MT5_FX")
+  assert "nats_subjects" not in Settings(_env_file=None).flat_dump()

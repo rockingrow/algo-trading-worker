@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
+from worker.schemas.risk_schema import RiskChoice
 from worker.schemas.signal_schema import SignalSchema
 
 
@@ -31,13 +32,19 @@ class TradePresenterProtocol(Protocol):
     result: dict,
     pos_ticket: Any,
     footer: str,
-    risk_info=None,
+    risk_info: RiskChoice | None = None,
     settings_dict: dict | None = None,
   ) -> str: ...
   @staticmethod
   def order_failed(signal: SignalSchema, result: dict, footer: str) -> str: ...
   @staticmethod
   def order_rejected(signal: SignalSchema, reason: str, footer: str) -> str: ...
+  @staticmethod
+  def exit_notice(
+    signal: SignalSchema, title: str, reason: str, footer: str
+  ) -> str: ...
+  @staticmethod
+  def admin_flat_not_executed(reason: str, footer: str) -> str: ...
   @staticmethod
   def position_unprotected_closed(
     signal: SignalSchema, result: dict, footer: str
@@ -48,6 +55,10 @@ class TradePresenterProtocol(Protocol):
   def signals_blocked(footer: str) -> str: ...
   @staticmethod
   def signals_allowed(footer: str) -> str: ...
+  @staticmethod
+  def strategies_changed(strategies: str, footer: str) -> str: ...
+  @staticmethod
+  def risk_changed(settings_dict: dict, footer: str) -> str: ...
   @staticmethod
   def admin_flat_closed(db_pos: dict, result: dict, footer: str) -> str: ...
   @staticmethod

@@ -12,6 +12,8 @@ invariant that an *attempted-but-failed* close leaves the DB row OPEN.
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from worker.gateways.errors import PositionsUnavailableError
 from worker.gateways.processor import BaseSignalProcessor
 from worker.schemas.cycle_schema import CycleOutcomeEnum, CycleStatusEnum
@@ -98,6 +100,10 @@ class FakePresenter:
   def signals_allowed(footer):
     return "Signals Allowed"
 
+  @staticmethod
+  def admin_flat_not_executed(reason, footer):
+    return f"flat not executed: {reason}"
+
 
 class FakeCycleNotifier:
   """Stand-in for CycleNotifier — owns an action only when it has a uxid."""
@@ -133,6 +139,7 @@ class FakeProc:
     self.presenter = FakePresenter
     # FOREX-like by default: the executor's strategy filter is trusted.
     self._live_positions_carry_strategy = live_positions_carry_strategy
+    self._configured = True
     self._account_id = account_id
     self._market_type = market_type
     self._gateway_value = gateway_value
@@ -153,6 +160,7 @@ class FakeProc:
       channel_notifier=SimpleNamespace(
         send_message=lambda m: self.notifications.append(m)
       ),
+      notifier=SimpleNamespace(send_message=lambda m: self.notifications.append(m)),
       cycle_notifier=self.cycle,
     )
 
@@ -183,7 +191,6 @@ class FakeProc:
   _log_flat_event = BaseSignalProcessor._log_flat_event
 
   _notify_cycle_or_send = BaseSignalProcessor._notify_cycle_or_send
-  _private_admin_subject = BaseSignalProcessor._private_admin_subject
 
 
 def _payload(**fields):
@@ -243,14 +250,24 @@ def test_public_matching_market_gateway_proceeds():
   assert len(proc.executor.closed) == 1
 
 
+@pytest.mark.parametrize(("by_magic", "closed"), [(True, 0), (False, 1)])
+def test_a_flat_before_the_broker_accepted_the_worker(by_magic, closed):
+  """Without magic numbers no MT5 position looks like the worker's own, so its row
+  would be marked FLATTED with the position still open."""
+  proc = FakeProc(
+    db_positions=[_db_pos()],
+    positions=[_pos()],
+    live_positions_carry_strategy=by_magic,
+  )
+  proc._configured = False
+  proc._handle_admin_message(_payload(), private=False)
+
+  assert len(proc.db.status_updates) == closed
+
+
 # ── private ADMIN subject routing (market / gateway / account_id required) ────
-# The private subject is ADMIN.<market>.<gateway>.<account_id>; the worker
+# The private subject is WORKER.<login>.ADMIN; the worker
 # re-validates that all three fields match its own identity before acting.
-
-
-def test_private_subject_is_market_gateway_account():
-  proc = FakeProc(account_id="100", market_type="FOREX", gateway_value="MT5")
-  assert proc._private_admin_subject == "ADMIN.FOREX.MT5.100"
 
 
 def test_private_matching_identity_proceeds():
@@ -563,6 +580,10 @@ def test_not_connected_short_circuits():
   proc._handle_admin_message(_payload())
   assert proc.executor.closed == []
   assert proc.db.flat_calls == []
+  # Never kept for later, so whoever sent it has to know.
+  assert proc.notifications == [
+    "flat not executed: The trading platform is not connected"
+  ]
 
 
 # ── the stored entry signal survives a FLAT (so the broker can still match) ───

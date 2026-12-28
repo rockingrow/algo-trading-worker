@@ -1,6 +1,6 @@
 # SQLite Schema (`worker_data.sqlite`)
 
-Three tables are created on startup by `db_init()` using WAL journal mode. There are no runtime migrations — the schema is created from scratch (drop the sqlite file to recreate).
+The tables are created on startup by `db_init()` using WAL journal mode. There are no runtime migrations — the schema is created from scratch (drop the sqlite file to recreate).
 
 The `positions` / `position_logs` columns are **gateway-neutral** because the same tables back both markets (FOREX/MT5 and CRYPTO/CEX). `worker/db/repository.py` is the single boundary that maps these physical columns to the application-domain names callers use (and parses the TEXT ref ids ↔ `int`), so the NATS `PositionEvent` contract and consumers are unaffected:
 
@@ -33,6 +33,7 @@ The canonical record for each open trade. `PositionCDC` watches this table for `
 | `gateway_message` | TEXT | Full original signal JSON (used by `PositionCDC` to extract `signal_id`, `sl`, `tp1`, etc.) |
 | `strategy_code` | INTEGER | Broker isolation handle (MT5 magic; `NULL` for crypto) |
 | `market_type` | TEXT | `FOREX` / `CRYPTO` tag |
+| `quantity_scale` | REAL | Entry size relative to the quantity the signal asked for (1 at the book's own risk, `NULL` on older rows, which reads as 1). A `TP1` sized by its payload is multiplied by it |
 | `sync_status` | TEXT | `PENDING` → `PUBLISHED` — drives CDC delivery |
 | `sync_time` | DATETIME | Timestamp of last successful publish |
 | `sync_version` | INTEGER | Bumped by every status change; `mark_position_synced` marks a row published only at the version the CDC read and published |
@@ -128,6 +129,22 @@ alerts with the signals to check on the broker (`stale_signal_attempts`).
 The default is `EXECUTED` so that a database upgraded in place keeps its
 previous behaviour exactly: before this column, the mere existence of a
 `position_logs` row blocked a replay.
+
+## `pending_exits` — Exits not carried out yet
+
+One row per exit signal whose position is still open. It is written before the exit is tried and deleted once it is settled, so the table is normally empty. The rules are in [Exits that have to wait](signal-execution.md#exits-that-have-to-wait). An existing database gets the table on the next start.
+
+| Column | Type | Description |
+| --- | --- | --- |
+| `id` | INTEGER PK | Auto-increment row ID, and the order the exits run in |
+| `position_id` | INTEGER | `positions.id` of the row the exit belongs to. Not the broker ticket: a late exit must never reach a position opened later |
+| `market_type` | TEXT | `FOREX` / `CRYPTO`; each worker runs only its own |
+| `signal_id` | TEXT | Unique per `market_type`, so a signal delivered twice is kept once |
+| `signal` | TEXT | The signal as JSON |
+| `attempts` | INTEGER | Raised **before** each attempt, so it also counts one the worker died in. Taken back when nothing was sent |
+| `next_attempt_at` | DATETIME | Earliest next attempt; `NULL` = not tried yet |
+| `waiting_reason` | TEXT | Why it waits, set when the operator was told |
+| `created_at` | DATETIME | When the exit arrived |
 
 ## `notifications` — Telegram outbox (store-and-forward)
 

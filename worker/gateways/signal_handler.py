@@ -145,6 +145,23 @@ class SignalHandler:
         )
     return positions[0]
 
+  def tracked_position(self, signal: SignalSchema) -> Optional[Dict[str, Any]]:
+    """The open row *signal* belongs to, found the way an exit finds it."""
+    return self._get_db_position(
+      signal.strategy, signal.symbol, signal_uxid=self._uxid_scope(signal)
+    )
+
+  def position_is_live(self, signal: SignalSchema, position: Dict[str, Any]) -> bool:
+    """Whether the broker still holds *position*, the tracked row of *signal*.
+
+    Raises when the broker cannot say."""
+    ticket = position["ref_source_id"] if self._uxid_scope(signal) else None
+    return bool(
+      self.strategy.get_open_positions(
+        signal.symbol, strategy=signal.strategy, position_ticket=ticket
+      )
+    )
+
   # ------------------------------------------------------------------ #
   #  Template: DB lookup + MT5 guard + inject source_ticket              #
   # ------------------------------------------------------------------ #
@@ -199,10 +216,23 @@ class SignalHandler:
       )
       return TradeResult.no_position(no_mt5_comment)
 
-    result = strategy_fn(signal, position_ticket)
+    result = strategy_fn(self._sized_as_opened(signal, db_pos), position_ticket)
     if result.get("success"):
       result["source_ticket"] = db_pos["ref_source_id"]
     return result
+
+  @staticmethod
+  def _sized_as_opened(signal: SignalSchema, db_pos: Dict[str, Any]) -> SignalSchema:
+    """*signal* with its quantity in the units of the position it closes a part of.
+
+    A TP1 names a share of the entry its producer sent. A position opened at
+    another risk level holds another size, and the same absolute quantity would
+    close all of it or next to nothing.
+    """
+    scale = db_pos.get("quantity_scale")
+    if signal.action is not SignalActionEnum.TP1 or not signal.quantity or not scale:
+      return signal
+    return signal.model_copy(update={"quantity": signal.quantity * scale})
 
   # ------------------------------------------------------------------ #
   #  Public entry-point                                                  #

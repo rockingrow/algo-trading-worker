@@ -1,0 +1,24 @@
+{
+  "action": "WORKER_CONNECTED_ACK",
+  "account_id": "CRYPTO-BINANCE-7654321",
+  "timestamp": "2026-06-30T00:00:00Z",
+  "strategies": [
+    "wt_cross_v1"
+  ],
+  "strategy_magic_map": {
+    "wt_cross_v1": 20260617
+  },
+  "retry_signals": [],
+  "settings": {
+    "signal_blocked": true,
+    "max_open_orders": 3,
+    "risk_level": 0
+  },
+  "crypto_leverage_init": {
+    "symbols": [
+      "BTC",
+      "ETH"
+    ],
+    "default_leverage": 10
+  }
+}

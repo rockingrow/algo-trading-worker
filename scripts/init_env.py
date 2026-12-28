@@ -49,6 +49,8 @@ FOREX_KEYS = (
   "FOREX_ALLOW_MULTI_STRATEGY_PER_SYMBOL",
   "FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL",
   "FOREX_HEDGE_MODE",
+  "FOREX_MAX_RISK_RATIO",
+  "FOREX_WEEKEND_TRADING",
 )
 CRYPTO_KEYS = (
   "CRYPTO_EXCHANGE",
@@ -72,11 +74,9 @@ CHOICES = {
 DESCRIPTIONS = {
   "APP_HOST": "Host/interface the FastAPI server binds to",
   "APP_PORT": "Port the FastAPI server listens on",
-  "BROKER_API_URL": "Base URL of the broker service this worker calls",
-  "BROKER_API_KEY": "API key used to authenticate with the broker",
   "NATS_URL": "NATS server URL the worker connects to",
-  "NATS_TOKEN": "Auth token for the NATS connection (blank if none)",
-  "NATS_SUBJECTS": "Signal subjects to listen on, comma-separated",
+  "NATS_USER": "Worker name the broker's operator gave you (/admin_worker_add)",
+  "NATS_TOKEN": "Key that came with that name",
   "MARKET_TYPE": "Which market this worker trades",
   "MT5_SERVER": "MT5 broker/trade server name",
   "MT5_LOGIN": "MT5 account login number",
@@ -93,6 +93,14 @@ DESCRIPTIONS = {
   ),
   "FOREX_HEDGE_MODE": (
     "Require a HEDGING MT5 account — a netting account blocks worker startup"
+  ),
+  "FOREX_MAX_RISK_RATIO": (
+    "Reject an entry whose lot risks more than this many times the intended risk "
+    "(0 = off, e.g. 1.5)"
+  ),
+  "FOREX_WEEKEND_TRADING": (
+    "Keep MT5 connected over the weekend for 24/7 symbols such as BTCUSD "
+    "(false -> disconnect Fri 22:00 to Sun 22:00 UTC)"
   ),
   "CRYPTO_EXCHANGE": "Crypto exchange gateway to use (currently BINANCE)",
   "CRYPTO_QUOTE_ASSET": "Quote asset appended to bare symbols (BTCUSD -> BTCUSDT)",
@@ -139,9 +147,7 @@ SECTION_RULE = "# " + "─" * 65
 # Values for these keys are always written with double quotes in .env
 # so special characters (spaces, commas, colons, JSON braces) are protected.
 QUOTED_KEYS = {
-  "BROKER_API_KEY",
   "NATS_TOKEN",
-  "NATS_SUBJECTS",
   "CRYPTO_API_KEY",
   "CRYPTO_API_SECRET",
   "CRYPTO_ACCOUNT_ID",

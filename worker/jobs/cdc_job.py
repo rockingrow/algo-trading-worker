@@ -85,7 +85,10 @@ class PositionCDC:
     self._db = db_service
     self._account_info_fn = account_info_fn
     self._poll_interval = poll_interval
-    self._strategy_magic_map: Dict[str, int] = strategy_magic_map or {}
+    # The live dict, not a copy: the broker may change it while this job runs.
+    self._strategy_magic_map: Dict[str, int] = (
+      {} if strategy_magic_map is None else strategy_magic_map
+    )
     self._stop_event = threading.Event()
     self._thread: threading.Thread | None = None
     # Whether the last publish failed — the outage is logged once rather than on

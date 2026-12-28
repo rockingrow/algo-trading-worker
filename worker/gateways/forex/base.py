@@ -218,7 +218,7 @@ class BasePlatformGateway(ABC):
   # ── Event ingestion ───────────────────────────────────────────────────── #
 
   def create_close_detection_job(
-    self, magic_numbers, db_service, notifier
+    self, magic_numbers, db_service, notifier, weekend_trading=False
   ):  # pragma: no cover - default no-op
     """Return a startable job that detects platform-side closes (terminal SL/TP/
     stop-out/manual), or ``None`` when the platform pushes such events instead.
@@ -226,6 +226,9 @@ class BasePlatformGateway(ABC):
     *magic_numbers* is a **callable** returning the magics the worker currently
     owns, not a fixed set: the broker re-pushes the strategy→magic map on every
     handshake, so the job must resolve it per scan rather than hold a snapshot.
+
+    *weekend_trading* says the connection is kept over the FOREX weekend, so the
+    job must not slow down when it finds the platform offline there.
 
     The returned object must expose ``start(stop_event=...)``.
     """

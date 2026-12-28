@@ -5,6 +5,66 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.4] - 2026-12-28
+
+### Added
+
+- **The risk of a worker can be chosen in Telegram: level 1, 2, 3, 4 or 5.** The broker sends the level its owner picked with `/risk` (`settings.risk_level`), on connect and while the worker runs. Level N risks N percent and takes the entry, SL, TP and quantity the signal carries for that level (`risk_levels`). The order of priority is broker, then `RISK_PERCENTAGE` when `USE_CUSTOM_RISK_PERCENTAGE` is on, then the book's own default in the signal. It applies to new entries of every book; open positions keep their size, SL and TP. Nothing changes until somebody picks a level, with one exception: a worker with `USE_CUSTOM_RISK_PERCENTAGE=true` and a whole `RISK_PERCENTAGE` from 1 to 5 also takes that level's SL and TP, once the signals carry levels. Any other percentage, or a signal without levels, keeps the book's SL and TP and changes the size alone; an entry sized by the payload's own quantity is resized only by `/risk`, never by `RISK_PERCENTAGE`. A `TP1` closes the same share of the position at every level. The `positions` table gains a column, `quantity_scale`, on the next start.
+
+- **The entry message names its risk and who set it**, for example `Risk: 1% (Level 1), set by: Broker /risk` and `Book default: 4%`.
+
+### Changed
+
+- **The `[Connected]` message shows the whole configuration.** Added: the risk in effect and who set it, the broker's risk level, whether signals are blocked, the strategies, slippage and entry drift limits, the FOREX platform, hedge mode, risk ratio and weekend trading, the crypto quote asset, leverage settings and symbols, and the notification settings. A setting that is off is printed as `DISABLED` or `NO LIMIT` instead of being left out.
+
+- **Breaking: the worker connects with a key of its own, and `NATS_SUBJECTS` is gone.** `NATS_USER` and `NATS_TOKEN` are now required: the worker name and key the broker's operator gets from the Telegram bot (`/admin_worker_add`). The shared token no longer works, and neither does a broker that runs without `NATS_USER=broker`, so update the worker when the broker switches. The strategies are chosen on the broker; a leftover `NATS_SUBJECTS` in `.env` is ignored. The key works for the first trading account that uses it. Do not put the login in `NATS_URL`: the worker logs that address and sends it to the management chat.
+
+### Security
+
+- **A refused setting no longer prints configuration values.** When a setting was refused at startup, the error quoted its input, and for a check on a whole group (a blank `NATS_TOKEN` beside `NATS_USER`, a missing MT5 credential) that was values read from `.env`, secrets included, cut only in the middle. It now names the setting or settings group and the reason, without the input. **What was already printed stays in console output and anything that captured it: rotate any secret that appears there.**
+
+### Removed
+
+- **`BROKER_API_URL` and `BROKER_API_KEY`.** The worker required them and never used them. The key opens the broker's whole admin API, including issuing worker keys, so it does not belong on a worker's machine: delete both lines from `.env`, and have the broker's operator change the key if a real one was in there.
+
+### Fixed
+
+- **The worker reconnects after NATS closed the connection for good.** A network drop was always recovered, but after most other server errors (a revoked or replaced key, too many connections, a payload that is too large) the NATS client never connects again. The worker stayed up, said "Retrying connection..." and received nothing until somebody restarted it. It now builds a new connection, subscribes again and repeats the `WORKER_CONNECTED` handshake. The pause between two attempts grows from 5 to 60 seconds, so a revoked key does not hammer the broker. When there is no stable connection for 5 minutes, the management chat gets one `[Outage]` message. Stopping the worker no longer sends a `[Disconnected] ... Retrying connection...` message.
+
+- **A broker that stays away no longer repeats the same error in Telegram.** With `TELEGRAM_LOG_ERRORS_ENABLED` on, the worker sent the same NATS error about once a minute until the connection was back. It now sends each error once per outage and logs the repeats as warnings. The `[Outage]` message after 5 minutes is unchanged.
+
+- **An exit is no longer lost while MT5 is disconnected.** `TP1`, `TP2`, `TP`, `SL`, `R_SL` and `FLAT` were dropped without a trace, and the strategy never sends them again. The exit of a tracked position is now stored in the database before it is tried and runs as soon as the platform is back, also after a restart and however long that takes. It belongs to the position that was open when it arrived: if that one is closed by then, nothing is sent. Exits of one position run in the order they came, and before a new entry. The database gains a table, `pending_exits`, on the next start.
+
+- **An exit is no longer lost while signals are blocked.** After `/prevent` (`BLOCK_SIGNAL`) the worker skipped every signal, so the `TP1`, `TP2`, `TP`, `SL`, `R_SL` or `FLAT` of an open position was dropped without a message, and `/allow` did not bring it back. The block now stops new entries only, which is what the bot says it does. Exits that were already waiting for the platform run as well instead of being held until `/allow`. The exit of an entry the block stopped is still skipped, so it cannot close an earlier position on the same symbol. **If you used the block to keep a position open against its strategy, it no longer does that.**
+
+- **A full close the platform refuses is tried again.** A closed market or a switched-off Algo Trading button used to end the exit after one error message. The worker now repeats it, after 15 seconds at first and every 10 minutes at most, until the position is closed, by the worker or by hand. This holds for CRYPTO too, for example when the exchange does not answer. A `TP1` is sent only once, because each one closes another part.
+
+- **An entry that arrives while MT5 is disconnected is recorded.** It is still not executed, but it is now a `REJECTED` position with the reason, reported to the broker on `TRADE`, and the Telegram message names the signal. An `ADMIN FLAT` that could not run says so and asks to be sent again.
+
+- **`uv.lock` records version 1.3.3.** The version was bumped without relocking, so every `uv run` rewrote the lockfile and left the checkout modified.
+
+- **An open MT5 position keeps the magic number it was opened under.** When the broker changes a strategy's number, or gives it to another strategy, the worker uses the new one only after that position is closed, also across a restart. Before, the position could no longer be found, and its TP, SL and FLAT did nothing.
+
+- **A worker the broker did not configure no longer opens positions, and it asks again.** After a `WORKER_CONNECTED_ERROR` (a refused key, missing settings, a database the broker could not read) the worker used to carry on without magic numbers or leverage until somebody restarted it. It now runs no signal (a CRYPTO worker still runs the exits of positions it tracks itself) and repeats the handshake every 30 seconds, also when applying the broker's answer failed half way. Position tracking and trade reports start once the broker accepts the worker: an MT5 worker without magic numbers would book its live positions as closed, and the broker drops the reports of a key it refused. An `ADMIN FLAT` that reaches an MT5 worker in that state is refused with an error instead of marking open positions as closed.
+
+- **Restarting MT5 no longer kills the other terminals on the machine.** After a long disconnect the worker force-killed every `terminal64.exe`, including those of other accounts and services, and started only its own again. It now kills only its own: the one that runs from `MT5_PATH` or, with that blank, the one it was last connected to. With a wrong path it kills nothing. When Windows refuses the kill, the worker reports a failed restart instead of a successful one. Give each worker on a machine its own MT5 installation.
+
+### Added
+
+- **The sample messages are checked field by field.** `examples/nats/` now holds what the broker and the worker really send, `null` fields included, and the same files are kept in `algo-trading-broker`. A test fails when a field is renamed or added on one side only. No message changed.
+
+- **A FOREX worker can keep trading over the weekend (`FOREX_WEEKEND_TRADING`, off by default).** The worker closes its MT5 connection from Friday 22:00 to Sunday 22:00 UTC, which also cut off 24/7 symbols such as BTCUSD and ETHUSD: a stop or target hit there was not recorded until the connection came back, and a signal got a single reconnect attempt. With the setting at `true` the connection stays up and a disconnect is recovered as on a weekday. It covers the whole account, so the broker is what refuses an order on a symbol whose market is closed. Restart the worker after changing it.
+
+- **The broker can change this worker's strategies and magic numbers while it runs.** It sends the new list with the magic numbers it needs, and the change applies from the next signal without a reconnect. Entries of a strategy that was taken away stop; while a position of it is open, its TP, SL and FLAT still arrive and its magic number is kept.
+
+- **`tls://` in `NATS_URL`** connects to a broker published on the internet behind a TLS proxy, such as Tailscale Funnel.
+
+- **`make check` and `make lock-check`.** `check` runs the lockfile check, ruff and the tests; `lock-check` fails when `uv.lock` no longer matches `pyproject.toml`.
+
+- **A refused or revoked key is reported in plain words**, once, in the management chat: ask the broker's operator for a new one, and check open positions yourself, because nothing arrives until then.
+
+- **A risk ceiling for FOREX entries (`FOREX_MAX_RISK_RATIO`, off by default).** The broker's minimum lot is a floor sizing cannot go under, so a small account or a wide stop could turn a 4% risk into 40% with nothing but a normal-looking lot in the log. With the setting at `1.5`, an entry whose lot would risk more than 1.5 times what was asked for is rejected before it is sent: recorded as `REJECTED`, reported to the broker on `TRADE` and notified like any other rejected entry. While the ceiling is on, an entry whose risk cannot be worked out (equity unavailable, no symbol specification, no tick value) is rejected too, where it used to open the minimum lot. The order applies the ceiling again to the lot it is about to send, so a quote or equity that changed after the first check cannot slip through; a refusal there is notified as a failed entry. It covers lots sized from risk and lots converted from the payload `quantity`. Exits are never gated, and an entry sized from risk without a stop is not covered. Existing workers are unchanged until the variable is set in `.env`. See [Design decisions](docs/design-decisions.md).
+
 ## [1.3.3] - 2026-12-22
 
 ### Fixed

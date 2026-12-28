@@ -2,9 +2,9 @@
 worker/schemas/inbox_schema.py
 ───────────────────────────────
 The WORKER_CONNECTED handshake — a NATS **request/reply**, not a SYSTEM
-broadcast. ``BaseSignalProcessor._announce_worker_connected`` sends
-:class:`WorkerConnectedSchema` as an ``nc.request`` (on the SYSTEM subject, but
-resolved via a private reply inbox NATS creates for the request) and the broker
+message. ``BaseSignalProcessor._announce_worker_connected`` sends
+:class:`WorkerConnectedSchema` as an ``nc.request`` (on this worker's own
+``WORKER_CONNECTED.<login>``, answered on its private inbox) and the broker
 answers on that inbox with exactly one message — either
 :class:`WorkerConnectedAckSchema` or :class:`WorkerConnectedErrorSchema`.
 
@@ -80,6 +80,19 @@ def _salvage_magic_map(raw: Any, dropped: list[str]) -> Optional[dict[str, int]]
   return kept if (kept or not raw) else None
 
 
+def _salvage_strategies(data: dict, dropped: list[str]) -> None:
+  """Leave ``strategies`` out when it is neither a list of names nor ``null``:
+  the worker only prints it, so a bad one must not cost it anything else."""
+  strategies = data.get("strategies")
+  if strategies is None:
+    return
+  if not isinstance(strategies, list) or not all(
+    isinstance(name, str) for name in strategies
+  ):
+    dropped.append("strategies — not a list of names")
+    del data["strategies"]
+
+
 def _salvage_signals(raw: Any, dropped: list[str]) -> list[SignalSchema]:
   """Keep every parseable replay entry, discarding only the bad ones — a batch
   exists to fill gaps, so one malformed signal must not cancel the rest."""
@@ -104,15 +117,12 @@ class WorkerConnectedSchema(SystemSchema):
   without parsing the identity string, which init sections belong in the ACK
   (e.g. ``crypto_leverage_init``) for this worker.
 
-  ``strategies`` is the list of strategy names this worker is subscribed to
-  (derived from ``NATS_SUBJECTS`` minus the always-listened control subjects
-  ADMIN/SYSTEM). The broker uses it to scope the ``strategy_magic_map`` and the
-  ``retry_signals`` replay it sends back in the ACK."""
+  It names no strategies: the broker knows which ones this worker has, and scopes
+  the ``strategy_magic_map`` and the ``retry_signals`` replay in the ACK to them."""
 
   action: SystemActionEnum = SystemActionEnum.WORKER_CONNECTED
   market: str
   gateway: str
-  strategies: list[str] = Field(default_factory=list)
 
 
 class WorkerConnectedAckSchema(SystemSchema):
@@ -125,12 +135,15 @@ class WorkerConnectedAckSchema(SystemSchema):
   logged. Everything the broker wants to push on connect therefore rides in this
   one envelope rather than as separate SYSTEM messages.
 
-  ``strategy_magic_map`` maps each strategy name (a subject in the worker's
-  ``NATS_SUBJECTS``) to its dedicated MT5 magic number, replacing the static
-  ``STRATEGY_MAGIC_MAP`` .env config: the broker owns the mapping centrally and
-  the worker keeps only the entries for the strategies it actually subscribes to,
-  storing them in settings from where the executor and ``PositionCDC`` read them
-  exactly as they read the old .env value. Omitting the field (or ``null``)
+  ``strategies`` is what the broker sends this worker: ``null`` for every
+  strategy, ``[]`` for none. It is for people reading the log; the broker does
+  the filtering.
+
+  ``strategy_magic_map`` maps each strategy this worker handles to its dedicated
+  MT5 magic number, replacing the static ``STRATEGY_MAGIC_MAP`` .env config: the
+  broker owns the mapping centrally, and includes strategies this worker has lost
+  but still holds a position on. The worker keeps it in settings, from where the
+  executor and ``PositionCDC`` read it exactly as they read the old .env value. Omitting the field (or ``null``)
   leaves the worker's current map untouched; an explicit ``{}`` clears it.
 
   ``settings`` restores the settings an operator set on this account in a
@@ -165,6 +178,7 @@ class WorkerConnectedAckSchema(SystemSchema):
 
   action: SystemActionEnum = SystemActionEnum.WORKER_CONNECTED_ACK
   settings: Optional[WorkerSettingsSchema] = None
+  strategies: Optional[list[str]] = None
   strategy_magic_map: Optional[dict[str, int]] = None
   crypto_leverage_init: Optional[CryptoLeverageInitSchema] = None
   retry_signals: list[SignalSchema] = Field(default_factory=list)
@@ -196,6 +210,7 @@ class WorkerConnectedAckSchema(SystemSchema):
 
     if data.get("settings") is not None:
       data["settings"] = _salvage_settings(data["settings"], dropped)
+    _salvage_strategies(data, dropped)
     if data.get("strategy_magic_map") is not None:
       data["strategy_magic_map"] = _salvage_magic_map(
         data["strategy_magic_map"], dropped
@@ -209,6 +224,35 @@ class WorkerConnectedAckSchema(SystemSchema):
       )
     data["retry_signals"] = _salvage_signals(data.get("retry_signals"), dropped)
 
+    data["dropped"] = dropped
+    return data
+
+
+class SystemWorkerStrategiesUpdateSchema(SystemSchema):
+  """The operator changed which strategies this worker is sent, while it was
+  connected: the ACK's ``strategies`` and ``strategy_magic_map``, on their own.
+
+  Nothing has to be subscribed or dropped, because the broker does the filtering.
+  What the worker needs is the magic number of a strategy it has just been given.
+  """
+
+  action: SystemActionEnum = SystemActionEnum.WORKER_STRATEGIES_UPDATE
+  strategies: Optional[list[str]] = None
+  strategy_magic_map: Optional[dict[str, int]] = None
+  dropped: list[str] = Field(default_factory=list, exclude=True)
+
+  @model_validator(mode="before")
+  @classmethod
+  def _salvage(cls, data: Any) -> Any:
+    if not isinstance(data, dict):
+      return data
+    data = dict(data)
+    dropped: list[str] = []
+    _salvage_strategies(data, dropped)
+    if data.get("strategy_magic_map") is not None:
+      data["strategy_magic_map"] = _salvage_magic_map(
+        data["strategy_magic_map"], dropped
+      )
     data["dropped"] = dropped
     return data
 

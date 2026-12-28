@@ -167,8 +167,14 @@ class CycleEventSchema(BaseModel):
   tp: Optional[float] = None
 
   risk_percent: Optional[float] = None
-  #: True when RISK_PERCENTAGE overrode the signal's own risk (marks it ⚙️).
+  #: Set on entries stored before ``risk_source`` existed: True when
+  #: RISK_PERCENTAGE overrode the signal's own risk (marks it ⚙️).
   risk_custom: bool = False
+  #: The other parts of the entry's :class:`~worker.schemas.risk_schema.RiskChoice`.
+  risk_level: Optional[int] = None
+  risk_source: Optional[str] = None
+  risk_book_percent: Optional[float] = None
+  risk_note: Optional[str] = None
   #: True when the worker sized the volume itself instead of using the payload.
   auto_volume: bool = False
   #: Percent of the position a TP1 closed, when one applied.
