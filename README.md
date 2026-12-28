@@ -1,3 +1,5 @@
+![Trading ecosystem: Ingester, QTE, Broker and Worker, with Strategies, Forecast and TradingView](docs/assets/ecosystem-landscape.png)
+
 # 🚀 Algo Trading Worker
 
 The execution end of an event-driven trading system. The worker subscribes to
