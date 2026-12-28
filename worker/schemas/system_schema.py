@@ -91,7 +91,7 @@ class WorkerSettingsSchema(BaseModel):
   value costs only its own setting.
   """
 
-  #: Whether signal execution is suspended for this worker. True == the account
+  #: Whether new entries are suspended for this worker. True == the account
   #: is under a BLOCK_SIGNAL; False == explicitly allowed; None == not pushed.
   signal_blocked: Optional[bool] = None
 

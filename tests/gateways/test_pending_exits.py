@@ -7,6 +7,7 @@ per-layer doubles would assume rather than show.
 
 import threading
 import time
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -631,17 +632,153 @@ def test_one_market_does_not_run_the_exits_of_the_other(proc, platform):
 # ── Gates and a failing store ─────────────────────────────────────────────── #
 
 
-def test_a_signal_block_holds_a_waiting_exit_until_it_is_lifted(proc, platform):
+def test_a_waiting_exit_runs_under_a_signal_block(proc, platform):
   platform.connected = False
   proc.receive(A.SL)
   platform.connected = True
   proc._signals_blocked = True
   proc._replay_pending_exits()
+  assert proc.status(111) == "SL" and proc.waiting == []
+
+
+@pytest.mark.parametrize("action", [A.TP1, *FULL_CLOSES])
+def test_a_signal_block_lets_the_exits_of_a_position_through(proc, platform, action):
+  proc._signals_blocked = True
+  proc.receive(action)
+
+  (close,) = platform.closed
+  assert close["volume"] == (0.5 if action is A.TP1 else 1.0)
+  assert proc.status(111) == ("FLATTED" if action is A.FLAT else action.value)
+  assert proc.waiting == [] and len(proc.channel) == 1
+
+
+def test_an_exit_received_offline_under_a_signal_block_is_kept(proc, platform):
+  proc._signals_blocked = True
+  platform.connected = False
+  proc.receive(A.SL)
   assert platform.closed == [] and len(proc.waiting) == 1
 
-  proc._signals_blocked = False
+  platform.connected = True
   proc._replay_pending_exits()
   assert proc.status(111) == "SL"
+
+
+def test_the_replay_on_connect_brings_exits_through_a_signal_block(proc, platform):
+  now = datetime.now(timezone.utc).isoformat()
+  proc._signals_blocked = True
+  proc._apply_retry_signals(
+    [
+      make_signal(A.LONG, signal_id="new", signal_uxid="B", timestamp=now),
+      make_signal(A.SL, signal_id="sl", timestamp=now),
+    ]
+  )
+  assert platform.placed == [] and proc.outcomes("new") == []
+  assert proc.status(111) == "SL"
+
+
+def test_a_signal_block_still_stops_an_entry(proc, platform):
+  proc._signals_blocked = True
+  proc.receive(A.LONG, signal_uxid="B")
+  assert platform.placed == [] and platform.closed == []
+  assert proc.outcomes("sig-LONG") == []
+  assert proc.channel == [] and proc.management == []
+
+
+@pytest.mark.parametrize("several_per_symbol", [False, True])
+@pytest.mark.parametrize("action", [A.TP1, *FULL_CLOSES])
+def test_the_exit_of_a_blocked_entry_leaves_another_cycle_alone(
+  platform, action, several_per_symbol
+):
+  """Cycle A is open, the entry of cycle B was blocked. Without the ids being
+  compared, B's exit would close A on a worker that keeps one position per symbol."""
+  proc = Processor(platform, allow_multi_positions_per_symbol=several_per_symbol)
+  proc.track(111, signal_uxid="A")
+  proc._signals_blocked = True
+
+  proc.receive(action, signal_uxid="B", signal_id="of-B")
+  assert platform.closed == [] and proc.status(111) == "OPENED"
+  assert proc.waiting == [] and proc.outcomes("of-B") == []
+  assert proc.channel == [] and proc.management == []
+
+  proc.receive(action, signal_uxid="A", signal_id="of-A")
+  assert len(platform.closed) == 1
+
+
+@pytest.mark.parametrize(
+  "tracked, sent", [(None, "A"), ("A", None), (None, None), ("A", "A")]
+)
+def test_a_missing_cycle_id_does_not_stop_an_exit(platform, tracked, sent):
+  """Rows and brokers older than the id must not leave a position without exits."""
+  proc = Processor(platform)
+  proc.track(111, signal_uxid=tracked)
+  proc._signals_blocked = True
+  proc.receive(A.SL, signal_uxid=sent)
+  assert proc.status(111) == "SL"
+
+
+@pytest.mark.parametrize("action", FULL_CLOSES)
+def test_a_signal_block_skips_an_exit_nothing_is_tracked_for(platform, action):
+  """What is open on the symbol was not opened here, so a FLAT is not for it."""
+  proc = Processor(platform)
+  proc._signals_blocked = True
+  proc.receive(action)
+  assert platform.closed == [] and proc.waiting == []
+  assert proc.channel == [] and proc.management == []
+
+
+def test_an_unreadable_store_does_not_stop_an_exit_under_a_signal_block(
+  proc, platform, monkeypatch
+):
+  proc._signals_blocked = True
+  monkeypatch.setattr(
+    proc.ctx.db_service,
+    "get_open_positions_by_strategy",
+    lambda *args, **kwargs: _broken(),
+  )
+  proc.receive(A.FLAT)
+  assert len(platform.closed) == 1
+
+
+@pytest.mark.parametrize("uxid", ["A", "C"])
+def test_asking_about_the_block_leaves_the_rows_of_other_cycles_alone(uxid):
+  """Two cycles stay open when several positions per symbol is switched off again.
+  Only what an exit does without a block may touch their rows."""
+  platform = Platform(111, 222)
+  proc = Processor(platform)
+  proc.track(111, signal_uxid="A")
+  proc.track(222, signal_uxid="C")
+  proc._signals_blocked = True
+
+  proc.receive(A.SL, signal_uxid="B", signal_id="of-B")
+  assert (proc.status(111), proc.status(222)) == ("OPENED", "OPENED")
+  assert platform.closed == []
+
+  proc.receive(A.SL, signal_uxid=uxid, signal_id=f"of-{uxid}")
+  assert platform.closed != []
+
+
+@pytest.mark.parametrize("action", FULL_CLOSES)
+def test_a_store_that_answers_again_still_keeps_a_blocked_cycle_out(
+  platform, action, monkeypatch
+):
+  proc = Processor(platform)
+  proc.track(111, signal_uxid="A")
+  proc._signals_blocked = True
+  read, answers = proc.ctx.db_service.get_open_positions_by_strategy, [_broken]
+  monkeypatch.setattr(
+    proc.ctx.db_service,
+    "get_open_positions_by_strategy",
+    lambda *args, **kwargs: answers.pop()() if answers else read(*args, **kwargs),
+  )
+
+  proc.receive(action, signal_uxid="B", signal_id="of-B")
+  assert answers == []
+  assert platform.closed == [] and proc.status(111) == "OPENED"
+  assert proc.waiting == []
+
+  answers.append(_broken)
+  proc.receive(action, signal_uxid="A", signal_id="of-A")
+  assert answers == [] and len(platform.closed) == 1
 
 
 def _broken(**kwargs):

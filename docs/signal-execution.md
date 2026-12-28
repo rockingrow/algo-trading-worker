@@ -123,7 +123,7 @@ A strategy sends each exit once and then takes the position for closed. So `TP1`
 | A full close is refused, fails or gets no answer | Tried again after 15 s, then 30, 60, 120, 240, 480 and every 600 s, until the position is closed. A new exit for the position cuts the pause short. The operator is told once; every attempt is in `position_logs` |
 | The platform cannot say what is open, so nothing was sent | Tried again after 30 s, `TP1` included |
 | `TP1` is refused, or the worker stopped while sending it | Not sent again: each `TP1` closes another part. The operator is told |
-| `BLOCK_SIGNAL` is on | Exits already waiting are held until `ALLOW_SIGNAL`. New ones are skipped, as before |
+| `BLOCK_SIGNAL` is on | Exits run all the same, those already waiting included. Skipped are the exit of an entry the block stopped and one no tracked position matches, see [the action](nats-admin.md#actions-block_signal--allow_signal) |
 | No tracked position matches | Tried once if the platform is connected. If not, it is not kept: logged as `FAILED` and reported as `Exit Not Executed` |
 
 - **There is no age limit.** The position it belongs to is still open, its strategy considers it closed and will not ask again. The 60-second limit on signals the *broker* replays stays: nothing ties those to a position. A late `TP1` behaves like any other: if the price has fallen back past the entry, the stop cannot be moved to breakeven and the rest of the position is closed as well.
