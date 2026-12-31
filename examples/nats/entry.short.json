@@ -1,6 +1,7 @@
 {
   "signal_id": "sig_987654321_short",
   "signal_uxid": "5C1E7A08B6D34F92",
+  "exit_reason": null,
   "timestamp": "2026-04-18T21:55:00Z",
   "strategy": "MT5_GOLD_M5_V1",
   "action": "SHORT",

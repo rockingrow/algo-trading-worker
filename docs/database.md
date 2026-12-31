@@ -34,7 +34,7 @@ The canonical record for each open trade. `PositionCDC` watches this table for `
 | `strategy_code` | INTEGER | Broker isolation handle (MT5 magic; `NULL` for crypto) |
 | `market_type` | TEXT | `FOREX` / `CRYPTO` tag |
 | `quantity_scale` | REAL | Entry size relative to the quantity the signal asked for (1 at the book's own risk, `NULL` on older rows, which reads as 1). A `TP1` sized by its payload is multiplied by it |
-| `sync_status` | TEXT | `PENDING` → `PUBLISHED` — drives CDC delivery |
+| `sync_status` | TEXT | `PENDING` to `PUBLISHED`, with optional `PNL_RETRY`, `PNL_RECHECK` and `PNL_FINAL` checks for late MT5 results |
 | `sync_time` | DATETIME | Timestamp of last successful publish |
 | `sync_version` | INTEGER | Bumped by every status change; `mark_position_synced` marks a row published only at the version the CDC read and published |
 | `created_at` / `updated_at` | DATETIME | Row timestamps (one-second resolution, so not used as a change marker; see `sync_version`) |

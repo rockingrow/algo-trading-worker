@@ -83,4 +83,6 @@ class PositionEvent(BaseModel):
 
   # MT5 account snapshot — required to create a Trade record on the broker.
   account_leverage: Optional[int] = None
+  exit_reason: Optional[str] = None
+  realized_pnl: Optional[float] = None
   account_balance: Optional[float] = None

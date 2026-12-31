@@ -1,6 +1,7 @@
 {
   "signal_id": "sig_123456789_long",
   "signal_uxid": "9F2C4B7E18A3D605",
+  "exit_reason": null,
   "timestamp": "2026-04-18T21:55:00Z",
   "strategy": "MT5_GOLD_M5_V1",
   "action": "LONG",

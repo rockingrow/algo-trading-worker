@@ -80,6 +80,7 @@ class SignalSchema(BaseModel):
   # every action of one trade into a single Telegram message (see
   # :mod:`worker.services.cycle_notification_service`).
   signal_uxid: Optional[str] = None
+  exit_reason: Optional[str] = None
   price: Optional[float] = None
   quantity: Optional[float] = None
   sl: Optional[float] = None

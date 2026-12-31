@@ -562,7 +562,14 @@ class PositionRepository(_SqliteRepository):
         # Oldest first, so the CDC publishes events in the order they happened
         # and stops at the first one it cannot deliver.
         cursor.execute(
-          "SELECT * FROM positions WHERE sync_status = 'PENDING' ORDER BY id"
+          """
+          SELECT * FROM positions
+          WHERE sync_status = 'PENDING'
+             OR (sync_status = 'PNL_RETRY' AND sync_time <= datetime('now', '-2 seconds'))
+             OR (sync_status = 'PNL_RECHECK' AND sync_time <= datetime('now', '-15 seconds'))
+             OR (sync_status = 'PNL_FINAL' AND sync_time <= datetime('now', '-3 minutes'))
+          ORDER BY sync_status != 'PENDING', id
+          """
         )
         rows = cursor.fetchall()
         return [self._row_to_dict(row) for row in rows]
@@ -570,8 +577,15 @@ class PositionRepository(_SqliteRepository):
       logger.exception(f"Failed to fetch pending sync positions: {e}")
       return []
 
-  def mark_position_synced(self, position_id: int, sync_version: int) -> bool:
-    """Mark a row published, but only if it is still at *sync_version* — the
+  def mark_position_synced(
+    self,
+    position_id: int,
+    sync_version: int,
+    *,
+    current: str = "PENDING",
+    following: str = "PUBLISHED",
+  ) -> bool:
+    """Advance a confirmed publication or history check only at *sync_version* — the
     version the CDC read and published. A row changed since then stays
     ``PENDING`` and is published again on the next poll."""
     try:
@@ -580,11 +594,11 @@ class PositionRepository(_SqliteRepository):
         cursor.execute(
           """
                 UPDATE positions
-                SET sync_status = 'PUBLISHED',
+                SET sync_status = ?,
                     sync_time = CURRENT_TIMESTAMP
-                WHERE id = ? AND sync_version = ? AND sync_status = 'PENDING'
+                WHERE id = ? AND sync_version = ? AND sync_status = ?
             """,
-          (position_id, sync_version),
+          (following, position_id, sync_version, current),
         )
         changed = cursor.rowcount > 0
         conn.commit()

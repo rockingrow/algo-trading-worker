@@ -35,7 +35,7 @@ class _Store:
   def get_pending_sync_positions(self):
     return list(self.rows)
 
-  def mark_position_synced(self, position_id, sync_version):
+  def mark_position_synced(self, position_id, sync_version, **kwargs):
     self.marked.append((position_id, sync_version))
     return True
 
@@ -105,3 +105,51 @@ def test_signal_fields_carry_a_single_target_tp():
   fields = PositionCDC._extract_signal_fields(message)
   assert fields["tp"] == 2050.0
   assert "tp2" not in fields
+
+
+def test_closed_position_pnl_includes_entry_costs_and_partial_exits():
+  import json
+  from types import SimpleNamespace
+
+  from worker.gateways.forex.mt5.gateway import MT5Gateway
+
+  deals = [
+    SimpleNamespace(entry=0, volume=1, profit=0, commission=-1),
+    SimpleNamespace(entry=1, volume=0.4, profit=4, fee=-0.25),
+  ]
+  gateway = object.__new__(MT5Gateway)
+  gateway._mt5 = SimpleNamespace(
+    history_deals_get=lambda position: deals if position == 102 else []
+  )
+  assert gateway.closed_position_pnl("102") is None
+  deals.append(SimpleNamespace(entry=1, volume=0.6, profit=5, swap=-0.5))
+  publisher = _Publisher()
+  store = _Store([_row(1, "TP1"), _row(2, "R_SL"), _row(3, "SL")])
+  store.rows[1]["gateway_message"] = json.dumps(
+    {"action": "R_SL", "exit_reason": "H6_RED_CANDLE"}
+  )
+  PositionCDC(
+    "test",
+    publisher,
+    store,
+    market_type="FOREX",
+    closed_pnl_fn=gateway.closed_position_pnl,
+  )._poll()
+  assert json.loads(publisher.published[1][1])["exit_reason"] == "H6_RED_CANDLE"
+  assert [json.loads(data)["realized_pnl"] for _, data in publisher.published] == [
+    None,
+    7.25,
+    None,
+  ]
+
+
+def test_only_the_current_exit_can_supply_its_reason():
+  import json
+
+  message = json.dumps({"action": "TP1", "exit_reason": "FIRST_TARGET", "sl": 5})
+  for status in ("SL", "TP2", "R_SL", "FLATTED", "TERMINAL_CLOSED", "FORCED_CLOSED"):
+    assert PositionCDC._extract_signal_fields(message, status) == {"sl": 5}
+  flat = json.dumps({"action": "FLAT", "exit_reason": "WEEKEND_FLAT"})
+  assert PositionCDC._extract_signal_fields(flat, "FLATTED") == {
+    "exit_reason": "WEEKEND_FLAT"
+  }

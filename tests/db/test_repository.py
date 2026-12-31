@@ -547,3 +547,71 @@ def test_the_quantity_scale_of_an_entry_is_read_back_for_its_exits(repo):
   )
   (row,) = repo.get_open_positions_by_strategy("s", "XAUUSD")
   assert row["quantity_scale"] == 0.5
+
+
+@pytest.mark.parametrize("recovered", [True, False])
+def test_late_pnl_is_bounded_and_survives_restart(repo, recovered):
+  import json
+
+  from worker.jobs.cdc_job import PositionCDC
+
+  _insert_open(repo)
+  repo.update_position_status(
+    "777",
+    PositionStatusEnum.TP1,
+    message=json.dumps({"action": "TP1", "exit_reason": "FIRST_TARGET"}),
+  )
+  repo.update_position_status("777", PositionStatusEnum.SL, closed_price=90)
+  published = []
+
+  class Publisher:
+    fail = False
+
+    def publish_confirmed(self, subject, data):
+      if self.fail:
+        raise TimeoutError
+      published.append(json.loads(data))
+
+  publisher = Publisher()
+
+  def poll(result):
+    PositionCDC(
+      "test",
+      publisher,
+      PositionRepository(),
+      market_type="FOREX",
+      account_info_fn=lambda: {"balance": 123},
+      closed_pnl_fn=lambda ticket: result,
+    )._poll()
+
+  def make_due():
+    with sqlite3.connect(settings.database.file) as connection:
+      connection.execute("UPDATE positions SET sync_time = datetime('now', '-1 hour')")
+
+  poll(None)
+  assert published[0]["exit_reason"] is None
+  assert published[0]["realized_pnl"] is None
+  assert published[0]["account_balance"] == 123
+  for state in ("PNL_RETRY", "PNL_RECHECK"):
+    assert repo.get_position("777")["sync_status"] == state
+    make_due()
+    poll(None)
+  assert len(published) == 1
+  assert repo.get_position("777")["sync_status"] == "PNL_FINAL"
+  make_due()
+  if recovered:
+    publisher.fail = True
+    poll(0.0)
+    assert repo.get_position("777")["sync_status"] == "PNL_FINAL"
+    publisher.fail = False
+    poll(0.0)
+    assert published[-1]["event"] == "UPDATED"
+    assert published[-1]["status"] == "SL"
+    assert published[-1]["account_balance"] is None
+    assert published[-1]["realized_pnl"] == 0.0
+  else:
+    poll(None)
+  make_due()
+  poll(1.0)
+  assert len(published) == (2 if recovered else 1)
+  assert repo.get_position("777")["sync_status"] == "PUBLISHED"

@@ -239,3 +239,20 @@ The cycle takes over reporting only when it can. `CycleNotifier.record()` return
 - the cycle write itself failed.
 
 Exactly one of the two fires — never both, never neither.
+
+
+## Closed position results
+
+Position CDC reads MT5 deals by the position identifier from `ref_source_id`.
+When entry and exit volumes match, `realized_pnl` sums profit, commission,
+swap and fee across the entry, all partial exits and the final exit. A
+missing or incomplete history, a reversal or an unsupported gateway leaves
+the value null. The close publishes immediately. For a supported position
+with missing history, SQLite schedules three further checks after successive
+delays of 2 seconds, 15 seconds and 3 minutes. Only a recovered result
+publishes an update. Its account snapshot is omitted to preserve the balance
+at close. After the last unsuccessful check the position remains unknown.
+
+For signal-driven exits, CDC forwards the optional `exit_reason` from the
+stored signal JSON only if its action matches the current execution.
+A terminal stop after a partial fill never inherits the partial's reason.
