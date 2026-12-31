@@ -1,5 +1,8 @@
 # CRYPTO (CEX / Binance)
 
+The `crypto` module runs this same Binance adapter and executor in a container.
+See the [cutover checklist](containers.md) before migrating an existing account.
+
 The CRYPTO gateway: host clock requirements, the CEX integration, Binance position mode and per-symbol leverage initialisation.
 
 ## Clock sync / NTP requirement (CRYPTO)
@@ -27,7 +30,7 @@ repeated `-1021 … re-syncing` warnings, means the host clock is not discipline
 
 ## Crypto (CEX) integration
 
-`MARKET_TYPE=CRYPTO` selects the crypto worker instead of the MT5 worker. The
+`MARKET_TYPE=crypto` selects the crypto worker instead of the MT5 worker. The
 crypto path is fully **exchange-agnostic** via the factory pattern and never
 imports MetaTrader5 or any `worker.gateways.forex.mt5.*` module:
 
@@ -83,12 +86,10 @@ reserved prefixes (`autoclose-`, `adl_autoclose`, `settlement_autoclose`).
 Sanitisation uses an ASCII class, so a non-ASCII strategy name cannot produce an
 id outside Binance's charset (`^[\.A-Z\:/a-z0-9_-]{1,36}$`).
 
-Required env when `MARKET_TYPE=CRYPTO` (Binance): `CRYPTO_API_KEY`,
-`CRYPTO_API_SECRET`, `CRYPTO_ACCOUNT_ID`, and `CRYPTO_QUOTE_ASSET` (defaults to
-`USDT`) — enforced by the settings validator. `CRYPTO_EXCHANGE` defaults to
-`BINANCE`; `CRYPTO_TESTNET` is optional, and `CRYPTO_HEDGE_MODE` (default
-`true`) is the Position Mode the worker enforces on the account at startup (see
-below). MT5 credentials are **not** required. See `.env.example`.
+Set MARKET_TYPE=crypto in .env and configure the crypto table in
+configs/crypto.toml. Supply api_key, api_secret, account_id, quote_asset
+and an explicit testnet flag. Check hedge_mode before connecting. See
+[shared configuration](configuration.md) for risk and account settings.
 
 ## Position Mode — Hedge vs One-way (CRYPTO / Binance)
 

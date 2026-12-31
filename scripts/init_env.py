@@ -1,25 +1,13 @@
 #!/usr/bin/env python3
-"""Interactive initializer for the project's ``.env`` file.
+"""Prompt for shared dotenv settings while retaining a backup on upgrades.
 
-Builds a ``.env`` from ``.env.example``. Re-running edits the existing file in
-place: ``.env.example`` provides the canonical set of keys, while the values
-already in ``.env`` become the prefilled defaults. Every key is written exactly
-once, so nothing is duplicated and existing values are never silently lost.
-
-``MARKET_TYPE`` decides which credential group you are prompted for:
-
-  * ``FOREX``  -> "FOREX / MT5 Configuration"
-  * ``CRYPTO`` -> "Crypto CEX Configuration"
-
-The group that does not match the chosen market keeps its current/default
-values untouched (it is written, just not prompted for).
-
-Usage:
-    uv run python scripts/init_env.py      # or:  make init
+Gateway credentials, the account budget and firm limits live in TOML. A
+legacy .env must be migrated before updating its common values here.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import sys
@@ -37,36 +25,9 @@ ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE_PATH = ROOT / ".env.example"
 ENV_PATH = ROOT / ".env"
 
-# Market-specific groups gated by MARKET_TYPE. Keys in the selected market's
-# group are prompted for; the other group is written with its existing/default
-# value.
-FOREX_KEYS = (
-  "MT5_SERVER",
-  "MT5_LOGIN",
-  "MT5_PASSWORD",
-  "MT5_PATH",
-  "MT5_NAME",
-  "FOREX_ALLOW_MULTI_STRATEGY_PER_SYMBOL",
-  "FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL",
-  "FOREX_HEDGE_MODE",
-  "FOREX_MAX_RISK_RATIO",
-  "FOREX_WEEKEND_TRADING",
-)
-CRYPTO_KEYS = (
-  "CRYPTO_EXCHANGE",
-  "CRYPTO_QUOTE_ASSET",
-  "CRYPTO_API_KEY",
-  "CRYPTO_API_SECRET",
-  "CRYPTO_ACCOUNT_ID",
-  "CRYPTO_TESTNET",
-  "CRYPTO_HEDGE_MODE",
-  "CRYPTO_LEVERAGE_INIT_SYMBOLS",
-  "MAX_LEVERAGE_CAP",
-  "MIN_LEVERAGE_CAP",
-)
 # Variables presented as a fixed-choice menu instead of free text.
 CHOICES = {
-  "MARKET_TYPE": ("FOREX", "CRYPTO"),
+  "MARKET_TYPE": ("crypto", "ctrader", "mt5"),
   "NOTIFICATION_MODE": ("VERBOSE", "SILENT", "ERROR"),
 }
 
@@ -77,49 +38,15 @@ DESCRIPTIONS = {
   "NATS_URL": "NATS server URL the worker connects to",
   "NATS_USER": "Worker name the broker's operator gave you (/admin_worker_add)",
   "NATS_TOKEN": "Key that came with that name",
-  "MARKET_TYPE": "Which market this worker trades",
-  "MT5_SERVER": "MT5 broker/trade server name",
-  "MT5_LOGIN": "MT5 account login number",
-  "MT5_PASSWORD": "MT5 account password",
-  "MT5_PATH": "Path to terminal64.exe (blank -> auto-detect via registry)",
-  "MT5_NAME": "Friendly label for this MT5 terminal/account",
-  "FOREX_ALLOW_MULTI_STRATEGY_PER_SYMBOL": (
-    "Let several strategies hold the same symbol (needs a HEDGING account "
-    "+ STRATEGY_MAGIC_MAP)"
-  ),
-  "FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL": (
-    "Let ONE strategy hold several positions per symbol, one per signal_uxid "
-    "(needs FOREX_HEDGE_MODE; the broker's max_open_orders still caps the account)"
-  ),
-  "FOREX_HEDGE_MODE": (
-    "Require a HEDGING MT5 account — a netting account blocks worker startup"
-  ),
-  "FOREX_MAX_RISK_RATIO": (
-    "Reject an entry whose lot risks more than this many times the intended risk "
-    "(0 = off, e.g. 1.5)"
-  ),
-  "FOREX_WEEKEND_TRADING": (
-    "Keep MT5 connected over the weekend for 24/7 symbols such as BTCUSD "
-    "(false -> disconnect Fri 22:00 to Sun 22:00 UTC)"
-  ),
-  "CRYPTO_EXCHANGE": "Crypto exchange gateway to use (currently BINANCE)",
-  "CRYPTO_QUOTE_ASSET": "Quote asset appended to bare symbols (BTCUSD -> BTCUSDT)",
-  "CRYPTO_API_KEY": "Exchange API key",
-  "CRYPTO_API_SECRET": "Exchange API secret",
-  "CRYPTO_ACCOUNT_ID": "Exchange account identifier (email)",
-  "CRYPTO_TESTNET": "true -> use the exchange's futures testnet",
-  "CRYPTO_HEDGE_MODE": "Position mode enforced at startup (true=Hedge, false=One-way)",
-  "CRYPTO_LEVERAGE_INIT_SYMBOLS": "Comma-separated symbols to set leverage on at startup (empty = skip)",
-  "MAX_LEVERAGE_CAP": "Upper bound applied by the leverage init job (e.g. 10)",
-  "MIN_LEVERAGE_CAP": "Fallback floor when a -4421 cap can't be parsed (e.g. 5)",
+  "MARKET_TYPE": "Required selector for configs/<gateway>.toml",
+  "DB_FILE": "SQLite path belonging only to this account",
   "SLIPPAGE_DEVIATION": "Max slippage in points (100 = $1.00)",
   "POSITION_TP1_PERCENT": "Percent of the position closed at the first take-profit",
   "TP1_MOVE_SL_TO_BREAKEVEN": "After TP1, move stop to breakeven (else keep entry SL)",
-  "CAPITAL": "Initial capital used for risk sizing",
-  "CAPITAL_CURRENCY": "Currency of the configured capital",
-  "VOLUME_DECISION_ENABLED": "Enable automatic position-size calculation",
-  "RISK_PERCENTAGE": "Percent of capital risked per trade",
-  "USE_ACCOUNT_EQUITY": "Sizing override: true=live equity, false=payload quantity, unset=per-signal use_equity_sizing",
+  "USE_ACCOUNT_EQUITY": "False uses fixed account.toml balance. True requires live equity.",
+  "VOLUME_DECISION_ENABLED": "Use a percentage of live volume for TP1 exits",
+  "RISK_PERCENTAGE": "Percent of fixed balance or live equity risked per entry",
+  "USE_CUSTOM_RISK_PERCENTAGE": "Override the strategy risk with RISK_PERCENTAGE",
   "LOG_LEVEL": "Logging verbosity (DEBUG, INFO, WARNING, ERROR)",
   "NOTIFICATION_MODE": "How much the worker notifies",
   "TELEGRAM_ENABLED": "Enable Telegram notifications",
@@ -148,9 +75,6 @@ SECTION_RULE = "# " + "─" * 65
 # so special characters (spaces, commas, colons, JSON braces) are protected.
 QUOTED_KEYS = {
   "NATS_TOKEN",
-  "CRYPTO_API_KEY",
-  "CRYPTO_API_SECRET",
-  "CRYPTO_ACCOUNT_ID",
   "TELEGRAM_BOT_TOKEN",
   "TELEGRAM_WORKER_LOG_CHAT_IDS",
   "TELEGRAM_PRIVATE_BROADCAST_CHAT_IDS",
@@ -232,7 +156,9 @@ def prompt_choice(
   label: str, default: str, options: tuple, desc: str | None = None
 ) -> str:
   """Ask the user to pick one of ``options`` (by number or name)."""
-  default = default if default in options else options[0]
+  if label == "MARKET_TYPE":
+    default = {"FOREX": "mt5", "CRYPTO": "crypto"}.get(default, default)
+  default = default if default in options else ""
   if desc:
     print(f"  # {desc}")
   print(f"  {label} — choose one:")
@@ -245,12 +171,13 @@ def prompt_choice(
     except EOFError:
       print()
       return default
-    if not answer:
+    if not answer and default:
       return default
     if answer.isdigit() and 1 <= int(answer) <= len(options):
       return options[int(answer) - 1]
-    if answer.upper() in options:
-      return answer.upper()
+    for option in options:
+      if answer.lower() == option.lower():
+        return option
     print(f"    ! Enter 1-{len(options)} or one of: {', '.join(options)}")
 
 
@@ -329,33 +256,15 @@ def build_plan(updating: bool):
 
 
 def collect_values(ordered_keys, default_for):
-  """Prompt for every value, gating the market-specific credential group."""
-  result: dict = {}
-  group_keys = set(FOREX_KEYS) | set(CRYPTO_KEYS)
-
-  # Phase 1 — everything outside the two market credential groups.
+  """Only edit shared settings. Preserve old keys without echoing credentials."""
   section("General configuration")
-  market_type = default_for("MARKET_TYPE") or CHOICES["MARKET_TYPE"][0]
-  for key in ordered_keys:
-    if key in group_keys:
-      continue
-    result[key] = ask(key, default_for(key))
-    if key == "MARKET_TYPE":
-      market_type = result[key]
-
-  # Phase 2 — only the credential group the chosen market requires; the other
-  # group keeps its current/default value untouched.
-  if market_type == "FOREX":
-    section("FOREX / MT5 Configuration  (MARKET_TYPE=FOREX)")
-    prompt_keys, keep_keys = FOREX_KEYS, CRYPTO_KEYS
-  else:
-    section("Crypto CEX Configuration  (MARKET_TYPE=CRYPTO)")
-    prompt_keys, keep_keys = CRYPTO_KEYS, FOREX_KEYS
-  for key in prompt_keys:
-    result[key] = ask(key, default_for(key))
-  for key in keep_keys:
-    result[key] = default_for(key)
-  return result, market_type
+  shared = parse_env(EXAMPLE_PATH)[1].keys() | {
+    "DB_FILE",
+    "TP1_MOVE_SL_TO_BREAKEVEN",
+    "STRATEGY_MAGIC_MAP",
+  }
+  result = {key: ask(key, default_for(key)) for key in ordered_keys if key in shared}
+  return result, result["MARKET_TYPE"]
 
 
 def write_env(base_entries, result, example_only, updating: bool) -> None:
@@ -377,6 +286,12 @@ def write_env(base_entries, result, example_only, updating: bool) -> None:
 
 
 def main() -> int:
+  if os.environ.get("WORKER_GATEWAY"):
+    from scripts.config import generate
+
+    generate(interactive=True)
+    return 0
+
   if not EXAMPLE_PATH.exists():
     print(f"error: {EXAMPLE_PATH} not found — cannot derive the template.")
     return 1
@@ -394,8 +309,13 @@ def main() -> int:
 
   section("Summary")
   print(f"  MARKET_TYPE             = {result.get('MARKET_TYPE')}")
+  if market_type not in CHOICES["MARKET_TYPE"]:
+    print("ERROR: MARKET_TYPE is required. Select crypto, ctrader or mt5.")
+    return 2
+  print(f"  Gateway file = configs/{market_type}.toml")
+  print("  Set capital, capital_currency and balance in config/account.toml.")
   print(
-    f"  Active credential group = {'MT5' if market_type == 'FOREX' else 'Crypto / Binance'}"
+    "  Set prop_enabled and prop_firm in the gateway. Configure max_daily_loss in the fund profile."
   )
   print()
   if not confirm(f"Write these values to {ENV_PATH.name}?", default=True):

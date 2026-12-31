@@ -150,7 +150,10 @@ class CryptoExecutor:
     if self._uses_payload_quantity(signal) and signal.quantity is None:
       return TradeResult.fail("Missing quantity")
 
-    qty = self.normalize_volume(symbol, self._resolve_entry_qty(signal, symbol))
+    sizing = {}
+    qty = self.normalize_volume(
+      symbol, self._resolve_entry_qty(signal, symbol, sizing=sizing)
+    )
     if qty <= 0:
       return TradeResult.fail("Computed quantity is zero")
 
@@ -174,6 +177,8 @@ class CryptoExecutor:
     if not result.get("success"):
       return result
 
+    if sizing:
+      result["sizing_base"] = sizing["base"]
     return self._attach_entry_orders(symbol, action, qty, signal, result)
 
   def _attach_entry_orders(
@@ -240,7 +245,9 @@ class CryptoExecutor:
     """
     return self._config.uses_payload_quantity(signal.use_equity_sizing)
 
-  def _resolve_entry_qty(self, signal: SignalSchema, symbol: str) -> float:
+  def _resolve_entry_qty(
+    self, signal: SignalSchema, symbol: str, *, sizing=None
+  ) -> float:
     """Entry quantity before final step-size normalization: risk-based when the
     worker sizes the entry itself (min qty if the signal carries no SL),
     otherwise the signal's own quantity. Caller guarantees a quantity exists in
@@ -256,6 +263,10 @@ class CryptoExecutor:
     if signal.sl:
       capital = self._risk_capital(equity_sizing)
       if capital is None:
+        if self._config.balance is not None:
+          from worker.gateways.errors import PositionsUnavailableError
+
+          raise PositionsUnavailableError("Live equity sizing unavailable")
         qty = self._min_qty(symbol)
         logger.error(
           "[open_position] Equity sizing requested but equity unavailable — using min qty=%s",
@@ -275,6 +286,8 @@ class CryptoExecutor:
       # linear in risk, so scaling risk scales the resulting qty by the same factor.
       scale_factor = signal.scale_quantity_factor()
       risk *= scale_factor
+      if sizing is not None:
+        sizing["base"] = capital
       qty = self.calculate_quantity(symbol, price, signal.sl, risk, capital)
       logger.info(
         "[open_position] RISK mode | price=%s sl=%s risk=%s%% capital=%s "
@@ -292,29 +305,14 @@ class CryptoExecutor:
     return qty
 
   def _risk_capital(self, equity_sizing: Optional[bool] = None) -> Optional[float]:
-    """Capital base for risk sizing.
-
-    Mirrors the Forex executor: the live account equity when equity sizing is on
-    for this entry, otherwise the fixed configured ``CAPITAL``. Returns ``None``
-    when equity is required but cannot be read, signalling the caller to fall
-    back to the symbol's minimum quantity rather than silently sizing off the
-    wrong base.
-
-    *equity_sizing* is the resolved decision from
-    :meth:`ExecutionConfig.resolve_equity_sizing`; ``None`` means no explicit
-    mode was expressed and the legacy ``CAPITAL`` base applies.
-    """
+    """Fixed account allocation or the gateway's current equity."""
     if not equity_sizing:
+      if self._config.balance is not None:
+        return self._config.balance
       return self._config.capital
     account = self._gateway.get_account()
-    equity = account.get("equity") if account else None
-    if not equity:
-      logger.error(
-        "[open_position] Equity sizing requested but account equity unavailable (%s).",
-        account,
-      )
-      return None
-    return float(equity)
+    equity = float(account.get("equity") or 0) if account else 0
+    return equity if math.isfinite(equity) and equity > 0 else None
 
   def _min_qty(self, symbol: str) -> float:
     """The symbol's minimum order quantity (conservative sizing floor)."""

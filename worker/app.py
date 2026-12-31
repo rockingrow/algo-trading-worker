@@ -1,7 +1,8 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 
+from worker.instance import claim_database
 from worker.logger import get_logger
 from worker.market import create_market_orchestrator
 from worker.services.db_service import DBService
@@ -19,24 +20,24 @@ async def lifespan(app: FastAPI):
 
     telegram_log_handler.start()
 
-  db_service = DBService()
-  db_service.initialize()
-  log.info("Database initialized.")
-
-  settings_dict = settings.flat_dump()
-  processor = create_market_orchestrator(settings_dict)
-  app.state.market_processor = processor
-
-  await processor.startup()
-  log.info("FastAPI lifespan started. API is now accepting requests.")
-  yield
-
-  await processor.shutdown()
-
-  if settings.telegram.enabled and settings.telegram.log_errors_enabled:
-    from worker.services.notification_service import telegram_log_handler
-
-    telegram_log_handler.stop()
+  with claim_database(
+    settings.database.file,
+    settings.account_id,
+    settings.crypto.testnet if settings.market_type == "CRYPTO" else False,
+  ):
+    db_service = DBService()
+    db_service.initialize()
+    if settings.prop.enabled:
+      db_service.positions.verify_trading_store()
+    processor = create_market_orchestrator(settings.flat_dump())
+    app.state.market_processor = processor
+    await processor.startup()
+    try:
+      yield
+    finally:
+      await processor.shutdown()
+      if settings.telegram.enabled and settings.telegram.log_errors_enabled:
+        telegram_log_handler.stop()
 
 
 def create_app() -> FastAPI:
@@ -47,4 +48,19 @@ def create_app() -> FastAPI:
     version="1.0.0",
     lifespan=lifespan,
   )
+
+  @app.get("/healthz")
+  async def health():
+    processor = getattr(app.state, "market_processor", None)
+    if processor is None or not processor.is_alive():
+      raise HTTPException(503, "Worker unavailable")
+    return {"alive": True}
+
+  @app.get("/readyz")
+  async def ready():
+    await health()
+    if not getattr(app.state.market_processor, "is_ready", lambda: False)():
+      raise HTTPException(503, "Worker not ready")
+    return {"ready": True}
+
   return app

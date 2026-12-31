@@ -835,3 +835,125 @@ def test_a_timed_out_close_reports_the_volume_that_actually_went(monkeypatch):
 
   assert result["success"] is True
   assert result["volume"] == pytest.approx(0.6)
+
+
+@pytest.fixture
+def protected_mt5(monkeypatch):
+  from worker.gateways.forex.mt5 import ftmo
+
+  now = 1800000000
+  monkeypatch.setattr(ftmo.time, "time", lambda: now)
+  api = FakeMt5(margin_per_lot=1000)
+  api._tick.time = now + 7200
+  api._account = SimpleNamespace(
+    login=1000,
+    server="TestServer",
+    credit=0,
+    trade_expert=True,
+    trade_allowed=True,
+    margin_mode=2,
+    balance=99500,
+    equity=99300,
+    margin_free=90000,
+    currency="USD",
+  )
+  terminal = SimpleNamespace(
+    connected=True, trade_allowed=True, tradeapi_disabled=False
+  )
+  api.terminal_info = lambda: terminal
+  api.orders_get = lambda: ()
+  api.DEAL_TYPE_BUY = 0
+  api.DEAL_TYPE_SELL = 1
+  api.history_deals_get = lambda start, end: [
+    SimpleNamespace(
+      ticket=1, time=end - 10, type=0, profit=-480, commission=-10, swap=-9, fee=-1
+    )
+  ]
+  api.history_deals_total = lambda start, end: 1
+  api.order_calc_profit = lambda side, symbol, vol, price, stop: -123.0
+  gw = MT5Gateway(
+    "TestServer", 1000, "pw", mt5_api=api, ftmo_enabled=True, utc_offset_minutes=120
+  )
+  monkeypatch.setattr(gw._bridge, "get_account_status", lambda: vars(api._account))
+  return gw, api, terminal, now
+
+
+def test_ftmo_mt5_verifies_history_permissions_clock_and_account(protected_mt5):
+  from worker.gateways.errors import PositionsUnavailableError
+
+  gw, api, terminal, now = protected_mt5
+
+  def snapshot():
+    return gw.ftmo_snapshot(now - 1000, now, "XAUUSDc")
+
+  assert snapshot().opening_balance == 100000
+  assert gw.stop_loss_amount("XAUUSDc", "LONG", 0.2, 2000, 1990) == 123
+  api._tick.time -= 90
+  with pytest.raises(ValueError):
+    snapshot()
+  api._tick.time += 90
+  api.history_deals_total = lambda *args: 2
+  with pytest.raises(ValueError):
+    snapshot()
+  terminal.trade_allowed = False
+  assert not gw.is_ready()
+  with pytest.raises(PositionsUnavailableError):
+    _place(gw)
+  terminal.trade_allowed = True
+  api._account.login = 123
+  assert not _place(gw).success
+  with pytest.raises(PositionsUnavailableError):
+    gw.get_positions()
+  assert not api.sent_requests
+
+
+def test_mt5_stop_exposure_can_reject_a_previously_accepted_lot(protected_mt5, config):
+  from dataclasses import replace
+
+  from helpers import make_signal
+
+  from worker.gateways.forex.executor import ForexExecutor
+
+  gw, api, _, now = protected_mt5
+  config = replace(
+    config,
+    prop_enabled=True,
+    prop_firm="ftmo",
+    balance=100000,
+    risk_percentage=0.02,
+    max_daily_loss=1.0,
+    order_loss_limit=1000,
+    total_equity_floor=90000,
+    entry_equity_floor=90500,
+    ftmo_currency="USD",
+  )
+  db = SimpleNamespace(has_unsettled_entry=lambda market: False)
+  executor = ForexExecutor(gw, config, db, {"strat-1": 42})
+  executor._ftmo._clock = lambda: now
+  signal = make_signal(signal_id="demo-mt5-1")
+  api._account.equity = 99500
+  assert executor.entry_risk_rejection(signal) is None
+  api._account.equity = 99300
+  assert not executor.open_position(signal).success
+  assert not api.sent_requests
+  api._account.equity = 99500
+  assert executor.open_position(signal).success
+  assert len(api.sent_requests) == 1
+  assert api.sent_requests[0]["volume"] == 0.02
+
+
+def test_partial_full_close_is_not_reported_as_flat(protected_mt5):
+  gw, api, _, _ = protected_mt5
+  api._order_results = [make_order_result(retcode=10010)]
+  api._positions = [make_position(magic=42, ticket=123, volume=0.4)]
+  result = gw.close_position(make_platform_position(ticket=123, volume=1.0))
+  assert not result.success and result.failure.value == "OUTCOME_UNKNOWN"
+
+
+@pytest.mark.parametrize("retcode", [10008, 10010])
+def test_unconfirmed_mt5_entry_never_recorded_as_a_refusal(retcode, monkeypatch):
+  monkeypatch.setattr(gateway_module.time, "sleep", lambda delay: None)
+  api = FakeMt5(order_results=[make_order_result(retcode=retcode)])
+  result = _place(_gateway(api))
+  assert not result.success and result.failure.value == "OUTCOME_UNKNOWN"
+  assert len(api.sent_requests) == 1

@@ -9,16 +9,7 @@ import os
 from types import SimpleNamespace
 from typing import List, Optional
 
-os.environ.setdefault("NATS_URL", "nats://localhost:4222")
-os.environ.setdefault("NATS_USER", "tung")
-os.environ.setdefault("NATS_TOKEN", "worker-key")
-os.environ.setdefault("MT5_SERVER", "TestServer")
-os.environ.setdefault("MT5_LOGIN", "1000")
-os.environ.setdefault("MT5_PASSWORD", "pw")
-os.environ.setdefault("TELEGRAM_ENABLED", "false")
-os.environ.setdefault("TELEGRAM_BOT_TOKEN", "test-token")
-os.environ.setdefault("TELEGRAM_WORKER_LOG_CHAT_IDS", "123")
-
+from worker import settings as settings_module
 from worker.gateways.crypto.base import (
   SIDE_LONG as CRYPTO_SIDE_LONG,
 )
@@ -35,6 +26,19 @@ from worker.gateways.forex.base import (
 )
 from worker.schemas.signal_schema import SignalActionEnum, SignalSchema
 from worker.schemas.trade_result import TradeResult
+
+os.environ.setdefault("NATS_URL", "nats://localhost:4222")
+os.environ.setdefault("NATS_USER", "tung")
+os.environ.setdefault("NATS_TOKEN", "worker-key")
+os.environ.setdefault("MT5_SERVER", "TestServer")
+os.environ.setdefault("MT5_LOGIN", "1000")
+os.environ.setdefault("MT5_PASSWORD", "pw")
+os.environ.setdefault("TELEGRAM_ENABLED", "false")
+os.environ.setdefault("TELEGRAM_BOT_TOKEN", "test-token")
+os.environ.setdefault("TELEGRAM_WORKER_LOG_CHAT_IDS", "123")
+
+# Build the singleton before any logger or adapter can import a local account.
+settings_module.settings = settings_module.Settings(_env_file=None)
 
 
 def make_symbol_info(**overrides):
@@ -549,3 +553,11 @@ class FakeExchangeGateway(BaseExchangeGateway):
 
   def get_account(self):
     return self._account
+
+
+def offline_child(cfg, stop):
+  """Spawn with the synthetic settings installed by this module on Windows."""
+
+  from worker.worker_runtime import _report_readiness
+
+  _report_readiness(SimpleNamespace(is_ready=lambda: True), stop)

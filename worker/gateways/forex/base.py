@@ -67,13 +67,14 @@ class PlatformPosition:
   """
 
   ticket: int
-  magic: int
+  magic: Optional[int]
   side: str  # SIDE_LONG / SIDE_SHORT
   volume: float
   price_open: float
   sl: float = 0.0
   tp: float = 0.0
   symbol: str = ""  # resolved platform symbol name
+  signal_uxid: Optional[str] = None
 
 
 class BasePlatformGateway(ABC):
@@ -85,6 +86,8 @@ class BasePlatformGateway(ABC):
   """
 
   name: str = "BASE"
+  managed_session = False
+  stable_tickets = False
 
   # ── Lifecycle ─────────────────────────────────────────────────────────── #
 

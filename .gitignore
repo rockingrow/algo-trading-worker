@@ -51,6 +51,14 @@ worker_data.sqlite
 .env.bak*
 .env.local
 .env.*.local
+config/account.toml
+config/account.toml.bak*
+configs/**/*.toml
+configs/**/*.toml.bak*
+!configs/**/*.example.toml
+data/
+*.token.json*
+*.sqlite.owner*
 
 # IDEs and Editors
 .vscode/

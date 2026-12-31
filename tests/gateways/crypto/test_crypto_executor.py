@@ -816,3 +816,14 @@ def test_the_entry_order_carries_the_id(config):
   assert ex.open_position(signal)["success"] is True
 
   assert gw.client_order_ids[0] == CryptoExecutor._client_order_id(signal)
+
+
+@pytest.mark.parametrize("live,qty", [(True, 0.1), (False, 0.04)])
+def test_account_file_base_always_wins_over_payload(config, live, qty):
+  cfg = replace(config, use_account_equity=live, balance=2000, capital=99)
+  gw = FakeGateway()
+  result = CryptoExecutor(gw, cfg).open_position(
+    make_signal(symbol="BTCUSD", sl=29000, quantity=50, use_equity_sizing=not live)
+  )
+  assert result["success"] and gw.orders[0][2] == qty
+  assert result.get("sizing_base") == (5000 if live else 2000)

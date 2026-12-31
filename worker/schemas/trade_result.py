@@ -226,6 +226,11 @@ def close_batch_result(
     # Summed, not last-write-wins like price/volume: the notification reports
     # one exit, so it needs what the whole exit booked.
     "profit": total_profit(closed),
+    **(
+      {"cumulative_profit": True}
+      if any(r.get("cumulative_profit") for r in closed)
+      else {}
+    ),
   }
   total = len(closed) + len(failed)
   if failed:

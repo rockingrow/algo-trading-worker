@@ -31,11 +31,28 @@ def _build_mt5(settings_dict: dict) -> BasePlatformGateway:
     password=settings_dict["mt5_password"].get_secret_value(),
     path=settings_dict.get("mt5_path"),
     slippage_deviation=settings_dict["slippage_deviation"],
+    ftmo_enabled=settings_dict.get("prop_enabled", False),
+    utc_offset_minutes=settings_dict.get("ftmo_mt5_utc_offset_minutes"),
   )
+
+
+def _build_ctrader(settings_dict: dict) -> BasePlatformGateway:
+  from worker.gateways.forex.ctrader.gateway import CTraderGateway
+  from worker.settings import CTraderSettings
+
+  # The flat values have already passed Settings validation. Never reload .env.
+  config = CTraderSettings.model_construct(
+    **{
+      name: settings_dict[field.serialization_alias]
+      for name, field in CTraderSettings.model_fields.items()
+    }
+  )
+  return CTraderGateway(config, logger=logger)
 
 
 _BUILDERS: Dict[ForexPlatformEnum, Callable[[dict], BasePlatformGateway]] = {
   ForexPlatformEnum.MT5: _build_mt5,
+  ForexPlatformEnum.CTRADER: _build_ctrader,
 }
 
 

@@ -452,6 +452,7 @@ def test_stopping_ends_the_thread_and_stays_stopped(closing, monkeypatch, state)
   subscriber.close()
 
   assert not client._thread.is_alive()
+  assert client._loop.is_closed()
   assert time.monotonic() - started < 3
   connects = len(server.connects)
   time.sleep(0.3)

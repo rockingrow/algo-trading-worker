@@ -21,6 +21,14 @@ from worker.settings import (
 # ``Settings.flat_dump()`` must keep reproducing this set so every downstream
 # consumer that reads ``settings_dict.get("<flat_key>")`` stays untouched.
 _LEGACY_FLAT_KEYS = {
+  "ctrader_client_id",
+  "ctrader_client_secret",
+  "ctrader_account_id",
+  "ctrader_login",
+  "ctrader_env",
+  "ctrader_name",
+  "ctrader_redirect_uri",
+  "ctrader_token_file",
   "notification_mode",
   "nats_url",
   "nats_user",
@@ -38,6 +46,8 @@ _LEGACY_FLAT_KEYS = {
   "forex_hedge_mode",
   "forex_max_risk_ratio",
   "forex_weekend_trading",
+  "prop_enabled",
+  "prop_firm",
   "crypto_exchange",
   "crypto_quote_asset",
   "crypto_api_key",
@@ -59,6 +69,7 @@ _LEGACY_FLAT_KEYS = {
   "tp1_move_sl_to_breakeven",
   "capital",
   "capital_currency",
+  "balance",
   "volume_decision_enabled",
   "use_custom_risk_percentage",
   "risk_percentage",

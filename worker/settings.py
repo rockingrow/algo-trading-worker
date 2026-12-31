@@ -1,11 +1,17 @@
 import math
+import os
 import re
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Annotated, Any, Optional
+from pathlib import Path
+from typing import Annotated, Any, Literal, Optional
 
+from dotenv import dotenv_values
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from worker.config_files import config_path, read_toml
+from worker.gateways.registry import MODULES
 
 
 class MarketTypeEnum(str, Enum):
@@ -35,6 +41,7 @@ class ForexPlatformEnum(str, Enum):
   """
 
   MT5 = "MT5"
+  CTRADER = "CTRADER"
 
 
 WATCHDOG_INTERVAL = 10  # seconds
@@ -119,6 +126,8 @@ _FLAT_GROUPS = (
   "logging",
   "nats",
   "forex",
+  "prop",
+  "ctrader",
   "crypto",
   "strategy",
   "risk",
@@ -251,6 +260,38 @@ class ForexSettings(BaseSettings):
     return v
 
 
+class PropSettings(BaseSettings):
+  """Select a risk profile separately from the gateway credentials."""
+
+  model_config = _GROUP_CONFIG
+
+  enabled: bool = _opt(False, "PROP_ENABLED", "prop_enabled")
+  firm: str = _opt("", "PROP_FIRM", "prop_firm")
+
+
+class CTraderSettings(BaseSettings):
+  """Demo credentials. An OAuth token is kept outside of deployment config."""
+
+  model_config = _GROUP_CONFIG
+
+  client_id: Optional[str] = _opt(None, "CTRADER_CLIENT_ID", "ctrader_client_id")
+  client_secret: Optional[SecretStr] = _opt(
+    None, "CTRADER_CLIENT_SECRET", "ctrader_client_secret"
+  )
+  account_id: Optional[int] = _opt(
+    None, "CTRADER_ACCOUNT_ID", "ctrader_account_id", gt=0
+  )
+  login: Optional[int] = _opt(None, "CTRADER_LOGIN", "ctrader_login", gt=0)
+  env: Literal["demo"] = _opt("demo", "CTRADER_ENV", "ctrader_env")
+  name: Optional[str] = _opt(None, "CTRADER_NAME", "ctrader_name")
+  redirect_uri: Optional[str] = _opt(
+    None, "CTRADER_REDIRECT_URI", "ctrader_redirect_uri"
+  )
+  token_file: str = _opt(
+    "data/ctrader.token.json", "CTRADER_TOKEN_FILE", "ctrader_token_file", min_length=1
+  )
+
+
 class CryptoSettings(BaseSettings):
   """Crypto CEX credentials + behaviour. Required only when ``MARKET_TYPE == CRYPTO``."""
 
@@ -377,6 +418,7 @@ class RiskSettings(BaseSettings):
   model_config = _GROUP_CONFIG
 
   capital: float = _opt(1000, "CAPITAL", "capital")
+  balance: Optional[float] = _opt(None, "BALANCE", "balance")
   capital_currency: str = _opt("USD", "CAPITAL_CURRENCY", "capital_currency")
   volume_decision_enabled: bool = _opt(
     True, "VOLUME_DECISION_ENABLED", "volume_decision_enabled"
@@ -389,14 +431,7 @@ class RiskSettings(BaseSettings):
   )  # Risk 2% of capital per trade
   use_account_equity: Optional[bool] = _opt(
     None, "USE_ACCOUNT_EQUITY", "use_account_equity"
-  )  # Tri-state worker-level override of the per-position ``use_equity_sizing``
-  # flag, and the highest-priority input to entry sizing:
-  #   True  → size every entry from the live account equity, ignoring the
-  #           payload's ``quantity``.
-  #   False → size every entry from the payload's ``quantity``.
-  #   unset → defer to ``position.use_equity_sizing`` in the signal payload;
-  #           when that is absent too, keep the legacy behaviour
-  #           (VOLUME_DECISION_ENABLED decides, risk sizing off CAPITAL).
+  )  # With account.toml, false always sizes from balance and true from live equity.
   # Maximum number of concurrently open orders (OPENED/TP1 positions) this worker
   # may hold. A new entry (LONG/SHORT) that would exceed the cap is not sent to the
   # broker: it is recorded with status REJECTED, reported to the broker on the TRADE
@@ -538,12 +573,22 @@ class Settings(BaseSettings):
   logging: LoggingSettings = Field(default_factory=LoggingSettings)
   nats: NatsSettings = Field(default_factory=NatsSettings)
   forex: ForexSettings = Field(default_factory=ForexSettings)
+  prop: PropSettings = Field(default_factory=PropSettings)
+  _verified_profile: dict = {}
+  ctrader: CTraderSettings = Field(default_factory=CTraderSettings)
   crypto: CryptoSettings = Field(default_factory=CryptoSettings)
   strategy: StrategySettings = Field(default_factory=StrategySettings)
   risk: RiskSettings = Field(default_factory=RiskSettings)
   telegram: TelegramSettings = Field(default_factory=TelegramSettings)
   database: DatabaseSettings = Field(default_factory=DatabaseSettings)
   web: WebSettings = Field(default_factory=WebSettings)
+
+  def __init__(self, _env_file=".env", **values):
+    # Pydantic does not forward _env_file to nested BaseSettings factories.
+    for group in _FLAT_GROUPS:
+      if group not in values:
+        values[group] = type(self).model_fields[group].annotation(_env_file=_env_file)
+    super().__init__(_env_file=_env_file, **values)
 
   @model_validator(mode="after")
   def _validate_market_requirements(self):
@@ -559,7 +604,23 @@ class Settings(BaseSettings):
     — so it is always in sync and never configured by hand. The gateway segment
     lets the broker route/identify by exchange without a separate lookup.
     """
-    if self.market_type == MarketTypeEnum.FOREX:
+    if (
+      self.market_type == MarketTypeEnum.FOREX
+      and self.forex.platform == ForexPlatformEnum.CTRADER
+    ):
+      account = self.ctrader
+      if not (
+        account.account_id
+        and account.login
+        and account.client_id
+        and account.client_secret
+        and account.client_secret.get_secret_value()
+      ):
+        raise ValueError(
+          "CTRADER requires account_id, login, client_id and client_secret"
+        )
+      self.account_id = f"FOREX-CTRADER-{account.account_id}"
+    elif self.market_type == MarketTypeEnum.FOREX:
       missing = [
         name
         for name, value in (
@@ -656,7 +717,157 @@ class Settings(BaseSettings):
     flat: dict = {"market_type": self.market_type, "account_id": self.account_id}
     for group in _FLAT_GROUPS:
       flat.update(getattr(self, group).model_dump(by_alias=True))
+    if self.prop.enabled and not self._verified_profile:
+      raise ValueError("ERROR: unverified prop configuration. Run Worker preflight.")
+    flat.update(self._verified_profile)
     return flat
 
 
-settings = Settings()
+_CONFIGS = Path(__file__).resolve().parents[1] / "configs"
+
+
+def _toml_group(group, model, source, module, env):
+  data = source.get(group, {})
+  if not isinstance(data, dict):
+    raise ValueError(f"Expected TOML table [{group}]")
+  values = {}
+  for key, value in data.items():
+    field = model.model_fields.get(key)
+    if not field or not isinstance(field.validation_alias, AliasChoices):
+      raise ValueError(f"Unknown or broker-owned setting in [{group}]")
+    alias = field.validation_alias.choices[0]
+    if module.name == "ctrader" and alias.startswith("MT5_"):
+      raise ValueError("MT5 credentials do not belong in a cTrader module")
+    if alias not in env:
+      values[alias] = value
+  if group == "forex":
+    values.setdefault("FOREX_PLATFORM", os.getenv("FOREX_PLATFORM", module.platform))
+    if module.name == "ctrader":
+      values.update(
+        {f"MT5_{key}": None for key in ("SERVER", "LOGIN", "PASSWORD", "PATH", "NAME")}
+      )
+  return model(_env_file=None, **values)
+
+
+def _active_groups(module, source: dict) -> set[str]:
+  active = {module.market.lower(), "prop"}
+  if module.name == "ctrader":
+    active.add("ctrader")
+  if source.keys() - active:
+    raise ValueError(
+      "Unknown or inactive TOML section. Shared settings belong in .env."
+    )
+  if module.name == "crypto":
+    crypto = source.get("crypto")
+    if not isinstance(crypto, dict) or not isinstance(crypto.get("testnet"), bool):
+      raise ValueError("Set crypto.testnet explicitly")
+  return active
+
+
+def _module_source(module, path, candidate):
+  from worker.preflight import StartupError
+
+  try:
+    source = read_toml(path) if candidate is None else candidate.copy()
+  except (OSError, ValueError):
+    raise StartupError(
+      f"Missing or invalid configs/{path.name} for MARKET_TYPE."
+    ) from None
+  if source.pop("gateway", None) != module.name:
+    raise StartupError("The TOML gateway must match MARKET_TYPE.")
+  if "prop" in source:
+    raise StartupError("Use prop_enabled and prop_firm at the TOML root.")
+  source["prop"] = {
+    name: source.pop(f"prop_{name}")
+    for name in ("enabled", "firm")
+    if f"prop_{name}" in source
+  }
+  if "enabled" in source["prop"] and not isinstance(source["prop"]["enabled"], bool):
+    raise StartupError("prop_enabled must be a TOML boolean.")
+  return source
+
+
+def _selector(dotenv):
+  from worker.preflight import StartupError
+
+  name = dotenv.get("MARKET_TYPE")
+  if name not in MODULES:
+    raise StartupError(
+      "MARKET_TYPE is required. Set exactly crypto, ctrader or mt5 in .env."
+    )
+  if any(os.getenv(k, name) != name for k in ("MARKET_TYPE", "WORKER_GATEWAY")):
+    raise StartupError(
+      "MARKET_TYPE conflicts with the requested gateway or Compose service."
+    )
+  return name
+
+
+def _shared_groups(directory, module, path, dotenv):
+  from worker.preflight import StartupError, read_account
+
+  obsolete = {"PROP_ENABLED", "PROP_FIRM", "CAPITAL", "CAPITAL_CURRENCY", "BALANCE"}
+  if obsolete.intersection(dotenv.keys() | os.environ.keys()):
+    raise StartupError(
+      "Remove PROP_ENABLED and PROP_FIRM from the environment. Set them in the gateway TOML. "
+      "Declare capital, capital_currency and balance only in config/account.toml."
+    )
+  account = read_account(directory)
+  groups = {
+    key: Settings.model_fields[key].annotation()
+    for key in ("logging", "nats", "telegram", "strategy", "web", "database")
+  }
+  risk = RiskSettings(
+    CAPITAL=account.capital,
+    CAPITAL_CURRENCY=account.capital_currency,
+    BALANCE=account.balance if account.balance is not None else 0.0,
+  )
+  if risk.use_account_equity is None:
+    risk.use_account_equity = False
+  if not risk.use_account_equity and (not risk.balance or risk.balance <= 0):
+    raise StartupError(
+      "Fixed sizing requires a positive balance in config/account.toml."
+    )
+  if not math.isfinite(risk.risk_percentage) or risk.risk_percentage <= 0:
+    raise StartupError("RISK_PERCENTAGE must be finite and positive.")
+  groups["risk"] = risk
+  if module.name != "mt5" and "file" not in groups["database"].model_fields_set:
+    groups["database"].file = f"data/{path.stem}.sqlite"
+  return groups
+
+
+def load_settings(directory: Path = _CONFIGS, *, candidate=None) -> Settings:
+  """Load the explicitly selected gateway, shared dotenv and account before I/O."""
+  from worker.preflight import StartupError, verify
+
+  dotenv = dotenv_values(".env", encoding="utf-8-sig")
+  gateway = _selector(dotenv)
+  path = config_path(directory, gateway, os.getenv("WORKER_NAME", gateway))
+  module = MODULES[gateway]
+  source = _module_source(module, path, candidate)
+  active = _active_groups(module, source)
+  groups = _shared_groups(directory, module, path, dotenv)
+  env = {name.upper() for name in os.environ}
+  for group in ("prop", "crypto", "forex", "ctrader"):
+    model = Settings.model_fields[group].annotation
+    groups[group] = (
+      _toml_group(group, model, source, module, env)
+      if group in active
+      else model.model_construct()
+    )
+  result = Settings(_env_file=None, market_type=module.market, **groups)
+  platform = (
+    result.forex.platform if module.market == "FOREX" else result.crypto.exchange
+  )
+  if platform.value != module.platform:
+    raise StartupError("Platform conflicts with MARKET_TYPE.")
+  return verify(result, directory, path.stem)
+
+
+def __getattr__(name: str):
+  """Allow config tools to inspect the schema before credentials exist."""
+  if name == "settings":
+    from worker.preflight import checked_settings
+
+    globals()[name] = checked_settings()
+    return globals()[name]
+  raise AttributeError(name)

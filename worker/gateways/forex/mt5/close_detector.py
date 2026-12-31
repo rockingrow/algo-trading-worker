@@ -11,29 +11,20 @@ of its own.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import datetime
-from enum import Enum
 from typing import List, Optional, Set
 
 import MetaTrader5 as mt5
 
 from worker.gateways.forex.mt5.deal_pnl import deal_realized_pnl
+from worker.gateways.forex.terminal_close import (
+  AccountSnapshot,
+  TerminalClosedEvent,
+  TerminalCloseReason,
+)
 from worker.logger import get_logger
 
 log = get_logger("worker.gateways.forex.mt5.close_detector")
-
-
-# ── Close-reason enum ─────────────────────────────────────────────────────── #
-
-
-class TerminalCloseReason(str, Enum):
-  """Reason codes for positions closed by the MT5 terminal without a broker signal."""
-
-  SL = "SL"
-  TP = "TP"
-  STOP_OUT = "STOP_OUT"
-  MANUAL = "MANUAL"
 
 
 # Map MT5 deal-reason codes → our enum.
@@ -61,53 +52,6 @@ def _build_mt5_maps() -> None:
     mt5.DEAL_ENTRY_OUT,
     getattr(mt5, "DEAL_ENTRY_OUT_BY", mt5.DEAL_ENTRY_OUT),
   )
-
-
-# ── Data transfer objects ─────────────────────────────────────────────────── #
-
-
-@dataclass
-class AccountSnapshot:
-  """Point-in-time snapshot of MT5 account state captured at position-close detection."""
-
-  login: int
-  name: str
-  balance: float
-  equity: float
-  leverage: int
-  margin: float
-  free_margin: float
-  margin_level: float
-  server: str
-
-
-@dataclass
-class TerminalClosedEvent:
-  """Event emitted when the MT5 terminal closes a position without a broker-side signal."""
-
-  # Position identity
-  source_ticket: str  # position ticket (= source_ticket in our system)
-  deal_ticket: str  # the closing deal ticket
-  symbol: str
-  # Close details
-  close_reason: TerminalCloseReason
-  deal_reason: int  # raw MT5 DEAL_REASON_* integer (4=SL, 5=TP, 6=SO, 0-2=MANUAL)
-  close_price: float
-  close_volume: float
-  close_time: datetime
-  # Entry details
-  entry_price: float
-  # Order parameters captured at entry time
-  sl: Optional[float]
-  tp: Optional[float]  # server-side TP (= tp1 price level in our system)
-  # Account snapshot at detection time
-  account: Optional[AccountSnapshot]
-  # Net realized PnL of the closing deal (price result minus commission/swap/fee),
-  # as MT5 booked it. ``None`` only when the deal carried no such fields at all.
-  profit: Optional[float] = None
-
-
-# ── Internal helpers ──────────────────────────────────────────────────────── #
 
 
 def _account_snapshot() -> Optional[AccountSnapshot]:

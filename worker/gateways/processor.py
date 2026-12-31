@@ -45,6 +45,7 @@ from typing import Any, Callable, Dict, Optional
 from pydantic import ValidationError
 
 from worker.context import WorkerContext
+from worker.db.daily_stats import ExitFill
 from worker.db.errors import PositionStoreUnavailableError
 from worker.gateways import guard
 from worker.gateways.admin_commands import AdminCommandsMixin
@@ -306,6 +307,15 @@ class BaseSignalProcessor(
 
     # Broker-specific jobs (health thread / terminal-close / user data stream).
     self._start_broker_jobs(stop_event)
+
+  def is_ready(self) -> bool:
+    """Probe cached state only. Health checks must never call a trading API."""
+    return bool(
+      self._configured
+      and self.subscriber
+      and self.subscriber.is_listening()
+      and self._is_connected()
+    )
 
   def run(self, stop_event) -> None:
     for subject, raw in self.subscriber.listen(stop_event=stop_event):
@@ -810,6 +820,7 @@ class BaseSignalProcessor(
     # so the fallback belongs here rather than in each executor close path (which
     # has no access to the signal anyway).
     if result.get("success") and not result.get("price") and signal.price:
+      result["estimated_price"] = True
       result["price"] = signal.price
     return result
 
@@ -857,6 +868,8 @@ class BaseSignalProcessor(
         action=action_val.lower(),
         volume=result.get("volume", signal.quantity),
         opened_price=result.get("price", signal.price),
+        initial_sl=None if result.get("estimated_price") else result.get("sl"),
+        sizing_base=result.get("sizing_base"),
         gateway_return_code=result.get("retcode"),
         comment=result.get("comment", ""),
         message=signal_json,
@@ -878,7 +891,11 @@ class BaseSignalProcessor(
         status = PositionStatusEnum.FORCED_CLOSED
         closed_price = failsafe.get("price") or closed_price
       if status:
+        fills = (ExitFill.from_result(result),)
+        if failsafe is not None and failsafe.get("success"):
+          fills += (ExitFill.from_result(failsafe),)
         self.ctx.db_service.update_position_status(
+          fills=fills,
           ref_source_id=pos_ticket,
           status=status,
           ref_id=result.get("ticket"),

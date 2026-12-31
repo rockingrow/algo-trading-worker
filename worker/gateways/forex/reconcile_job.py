@@ -152,6 +152,8 @@ class ForexReconcileJob(BasePositionReconcileJob):
     return positions
 
   def _live_keys(self, pos: Any) -> Set[Any]:
+    if getattr(self._gateway, "stable_tickets", False) is True:
+      return {self._ticket_key(pos.ticket)}
     # Ticket first; the slot keys let a re-ticketed position still match its row.
     return {
       self._ticket_key(pos.ticket),
@@ -160,6 +162,8 @@ class ForexReconcileJob(BasePositionReconcileJob):
     }
 
   def _db_keys(self, row: Dict[str, Any]) -> Set[Any]:
+    if getattr(self._gateway, "stable_tickets", False) is True:
+      return {self._ticket_key(row["ref_source_id"])}
     keys = {
       self._ticket_key(k)
       for k in (row.get("ref_id"), row.get("ref_source_id"))

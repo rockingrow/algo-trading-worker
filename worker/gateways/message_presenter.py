@@ -180,6 +180,8 @@ class BaseMessagePresenter:
   def _auto_sized(signal, settings_dict: dict | None) -> bool:
     """True when the worker sized the volume itself (gear icon), mirroring
     ``ExecutionConfig.uses_payload_quantity``."""
+    if (settings_dict or {}).get("balance") is not None:
+      return True
     equity_sizing = BaseMessagePresenter._resolve_equity_sizing(signal, settings_dict)
     if equity_sizing is not None:
       return equity_sizing
@@ -412,6 +414,7 @@ class BaseMessagePresenter:
       f"{base._risk_percentage_line(s)}"
       f"{base._volume_decision_line(s)}"
       f"CAPITAL: <b>{s.get('capital')} {s.get('capital_currency', '')}</b>\n"
+      f"{base._setting_line('BALANCE', 'LIVE EQUITY' if s.get('use_account_equity') else s.get('balance'))}"
       f"{base._use_account_equity_line(s)}"
       f"{base._tp1_percent_line(s)}"
       f"{base._tp1_be_line(s)}"

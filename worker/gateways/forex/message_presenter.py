@@ -54,7 +54,16 @@ class ForexMessagePresenter(BaseMessagePresenter):
       f"{line('FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL', bool(s.get('forex_allow_multi_positions_per_symbol')))}"
       f"{line('FOREX_MAX_RISK_RATIO', s.get('forex_max_risk_ratio'), off='NO LIMIT')}"
       f"{line('FOREX_WEEKEND_TRADING', bool(s.get('forex_weekend_trading')))}"
+      f"{line('PROP_ENABLED', bool(s.get('prop_enabled')))}"
+      f"{line('PROP_FIRM', s.get('prop_firm'))}"
+      f"{line('MAX_DAILY_LOSS (%)', s.get('max_daily_loss'))}"
+      f"{line('FTMO_CURRENCY', s.get('ftmo_currency'))}"
+      f"{line('FTMO_MT5_UTC_OFFSET_MINUTES', s.get('ftmo_mt5_utc_offset_minutes'))}"
     )
+    if s.get("prop_enabled"):
+      market_lines += (
+        "FTMO 2-Step Swing · strict 1% per order · total 10% · entry guard only\n"
+      )
     cfg = ForexMessagePresenter._startup_sections(s, market_lines=market_lines)
     return _box(
       f"{CONNECTED} <b>[Connected] FOREX Worker</b>\n\n{cfg}{_DIVIDER}\n{footer}"

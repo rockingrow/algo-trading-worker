@@ -6,14 +6,14 @@ How the worker fits into the trading system, how the repository is laid out, and
 
 ### Market
 
-The `MARKET_TYPE` environment variable defines which trading market the worker operates on:
+The required MARKET_TYPE in .env selects a gateway. The registry maps it to the internal market.
 
 | Value | Description |
 | --- | --- |
-| `FOREX` | Foreign exchange — instruments like `XAUUSD`, `EURUSD`, etc. Execution goes through the **MT5** gateway (Windows only). |
+| `FOREX` | Instruments such as `XAUUSD` and `EURUSD` through MT5 on Windows or cTrader demo. |
 | `CRYPTO` | Cryptocurrency — perpetual futures on instruments like `BTCUSDT`. Execution goes through a **CEX** gateway (any OS). |
 
-The market type drives the entire execution path: which gateway is loaded, which environment variables are required, and whether the worker runs as a subprocess (FOREX) or a background thread (CRYPTO).
+`worker/gateways/registry.py` maps each module to a market, platform and isolation mode. The market selects the processor. Its factory imports only the selected adapter.
 
 ### Gateway
 
@@ -22,9 +22,16 @@ A gateway is the integration layer between this worker and the actual trading pl
 | Market | Gateway | Technology |
 | --- | --- | --- |
 | `FOREX` | **MT5** (`worker/gateways/forex/mt5/`) | MetaTrader 5 terminal via the `MetaTrader5` C extension. Windows-only. Managed as an isolated child process due to GIL constraints. |
+| `FOREX` | **cTrader demo** (`worker/gateways/forex/ctrader/`) | TLS WebSocket, one account per worker thread. The [demo adapter](ctrader.md) owns session recovery. |
 | `CRYPTO` | **CEX** (`worker/gateways/crypto/`) | Centralized Exchange via REST + WebSocket. Exchange-agnostic by design — the first concrete implementation is **Binance** Futures (`worker/gateways/crypto/binance/`). Adding a new exchange only requires implementing `BaseExchangeGateway` and registering it in `ExchangeFactory`. |
 
 The selected gateway handles all order execution, position queries, and real-time event streaming (MT5 terminal events for FOREX; exchange user-data WebSocket for CRYPTO). Business logic above the gateway layer is market-agnostic.
+
+Startup runs [prop preflight](ftmo.md) on the effective configuration before
+opening SQLite. The FOREX executor alone owns the entry limit. Each adapter
+supplies history, account data and stop loss in account currency. The MT5
+child publishes a readiness heartbeat to the parent through shared memory.
+The parent rejects a missing heartbeat or one older than 15 seconds.
 
 ## System Architecture
 
@@ -44,7 +51,7 @@ graph TD
     subgraph W1["Worker — Forex (MT5)"]
         W1A[Signal Handler] --> W1B[(SQLite)]
     end
-    subgraph W2["Worker — Forex (MT5)"]
+    subgraph W2["Worker — Forex (cTrader demo, requires Broker support)"]
         W2A[Signal Handler] --> W2B[(SQLite)]
     end
     subgraph WN["Worker — Crypto (CEX, e.g. Binance)"]
@@ -72,7 +79,10 @@ worker/
 │   ├── errors.py                 # PositionsUnavailableError (market-neutral)
 │   ├── reconcile_job.py          # BasePositionReconcileJob — shared broker↔DB reconciler (Template Method)
 │   ├── signal_handler.py         # Routes signals to the correct execution flow
-│   ├── forex/           # FOREX — platform-agnostic layer + per-platform adapters (mt6 slots in beside mt5)
+│   ├── registry.py      # Module identity and isolation mode
+│   ├── forex/           # FOREX platform adapters
+│   │   ├── ctrader/                  # Demo Open API, OAuth tokens, symbols and events
+│   │   ├── terminal_close.py         # Shared status, persistence and notifications
 │   │   ├── base.py                   # BasePlatformGateway (ABC) + SymbolSpec / Tick / PlatformPosition
 │   │   ├── factory.py                # PlatformFactory — selects the forex platform
 │   │   ├── executor.py               # ForexExecutor (TradeExecutorProtocol)
@@ -135,7 +145,7 @@ worker/
 ├── context.py           # WorkerContext — market-agnostic services (DB, notifiers, outbox)
 ├── logger.py            # Structured logging configuration
 ├── main.py              # Application entry point
-├── market.py            # Gateway orchestrators (FOREX=process, CRYPTO=thread) + worker entry points + factory
+├── market.py            # Process for MT5, thread for Binance or cTrader
 ├── nats_client.py       # NatsClient — keeps one NATS connection alive in a daemon thread, replacing a client closed for good
 ├── process_manager.py   # WorkerProcessManager — generic subprocess supervisor
 ├── worker_runtime.py    # run_worker() — shared child-process bootstrap
@@ -144,9 +154,9 @@ worker/
 
 ## Process Lifecycle & Watchdog
 
-How the worker is hosted depends on the market (`create_market_orchestrator`):
+The module registry drives `create_market_orchestrator`.
 
-- **FOREX** — a child **process** (the parent FastAPI process never loads the MT5 C extension), supervised by a watchdog:
+- **MT5** runs in a child process supervised by a watchdog.
 
   ```text
   FastAPI (parent)
@@ -157,12 +167,13 @@ How the worker is hosted depends on the market (`create_market_orchestrator`):
           └── WorkerProcessManager.stop()   — on FastAPI shutdown
   ```
 
-- **CRYPTO** — no GIL isolation needed (pure-Python gateway), so it runs in a background **thread** under the FastAPI app (`ThreadGatewayOrchestrator`, same watchdog/restart contract as FOREX), launched the same way via `make start`.
+- **Binance and cTrader** run in a background thread under FastAPI. Each restart receives a fresh stop event so jobs from an earlier generation stay stopped.
 
 Daemon threads running alongside the NATS message loop:
 
 | Thread | Markets | Interval | Purpose |
 | --- | --- | --- | --- |
+| `ctrader-session`, `ctrader-websocket`, `ctrader-closes` | cTrader demo | supervision and push | Refresh the grant, reconnect, route messages and serialize server closes with signal processing. |
 | `forex-health` | FOREX | 15 s (`MT5_HEALTH_INTERVAL`); 15 min while market closed | Checks MT5 connection; sends Telegram alert on disconnect/reconnect, and relaunches/restarts the terminal when needed. Parks the connection over the weekend-closed window unless `FOREX_WEEKEND_TRADING=true` (see [FOREX weekend handling](forex.md#forex-weekend-market-closed-handling)) |
 | `MT5EventJob` | FOREX | 5 s; paused only while the terminal connection is parked | Detects terminal-side position closes (SL/TP/Stop-Out/manual) |
 | `binance-user-stream` | CRYPTO | push | Websocket user-data stream → exchange-side fills / SL / TP / liquidation |
@@ -172,4 +183,4 @@ Daemon threads running alongside the NATS message loop:
 | `PositionCDC` | both | 2 s | Publishes `PENDING` position rows to NATS `TRADE` subject |
 | `NotificationJob` | both | 1 s | Drains the `notifications` outbox and dispatches Telegram messages (with exponential-backoff retries) |
 
-All threads share the same `stop_event` — a `multiprocessing.Event` for FOREX, a `threading.Event` for CRYPTO — and exit cleanly when it is set.
+Worker jobs share a process event for MT5 or a thread event for Binance and cTrader. Closing the adapter also stops its transport.

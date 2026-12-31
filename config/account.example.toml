@@ -1,0 +1,18 @@
+# One deployment per account. Replace the zeros before starting the Worker.
+# !!! WARNING / ERROR !!! With prop trading enabled, an entry must risk
+# strictly less than 1% of capital (or live equity) and fit the daily budget.
+
+# Actual account capital declared by the administrator, in account currency.
+# For FTMO, use the original funded amount. Startup computes the total loss floors
+# and, only in fixed mode, the 1% order limit from this amount.
+capital = 0
+
+# Account currency code. Match the platform and the selected fund profile.
+capital_currency = "USD"
+
+# Fixed amount allocated to this strategy, in the same currency.
+# USE_ACCOUNT_EQUITY=false keeps this amount unchanged across restarts.
+# USE_ACCOUNT_EQUITY=true ignores it for sizing and the daily loss limit.
+# Example: balance = 10000 and strategy risk = 4% targets a 400 loss at SL.
+# The daily loss budget is balance * max_daily_loss / 100 when enabled.
+balance = 0

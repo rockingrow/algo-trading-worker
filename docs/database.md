@@ -1,6 +1,6 @@
 # SQLite Schema (`worker_data.sqlite`)
 
-The tables are created on startup by `db_init()` using WAL journal mode. There are no runtime migrations — the schema is created from scratch (drop the sqlite file to recreate).
+The worker runs `db_init()` on startup and uses WAL journal mode. Keep the existing database and its committed WAL state through upgrades. For Linux deployments see the [backup and migration procedure](containers.md). The `.owner` sidecar holds a local process lock for each account. It records the gateway, account identifier and Binance environment where applicable.
 
 The `positions` / `position_logs` columns are **gateway-neutral** because the same tables back both markets (FOREX/MT5 and CRYPTO/CEX). `worker/db/repository.py` is the single boundary that maps these physical columns to the application-domain names callers use (and parses the TEXT ref ids ↔ `int`), so the NATS `PositionEvent` contract and consumers are unaffected:
 
@@ -11,6 +11,40 @@ The `positions` / `position_logs` columns are **gateway-neutral** because the sa
 | `strategy_code` | `magic` | INTEGER (MT5 magic; `NULL` for crypto) |
 | `gateway_return_code` | `mt5_retcode` | INTEGER broker/exchange status code |
 | `gateway_message` | `message` | Raw signal/event JSON |
+
+Protected profiles check SQLite integrity, WAL, required trading tables and
+write access before subscribing. An unsettled entry in `position_logs` stops
+new [FTMO entries](ftmo.md) across restarts. The daily balance comes from
+platform history. No local midnight reset is needed.
+
+## Daily statistics
+
+The additive daily_stats table has a primary key of (account_id, trading_day).
+FTMO uses Prague calendar days. Other accounts use UTC. SQLite records active
+days when Worker positions change. Existing history is left intact. Older
+positions gain nullable initial_sl and sizing_base columns through a guarded
+migration. No synthetic historical fills are generated.
+
+| Column | Meaning |
+| --- | --- |
+| opened_count, closed_count | Tracked positions opened and fully closed. Rejected entries are excluded. |
+| exit_count | Exit events, including TP1 and terminal closes. A repeated TP1 or an already closed row adds nothing. |
+| gross_profit, gross_loss | Positive sum of gains and positive magnitude of losses from reported realized PnL. |
+| net_pnl | Sum of reported exit PnL in the account currency. Fee coverage depends on the gateway. |
+| total_r | Sum of (exit price − entry price) / (entry price − initial SL), weighted by closed volume / original volume. |
+| total_loss_pct | 100 × gross_loss / reference_balance. This is a realized loss report. Live headroom comes from the platform. |
+| currency, reference_balance | Account currency and fixed allocation. In live mode the first recorded trade's sizing equity anchors the day, including the original entry basis for a carried position. |
+
+The Worker uses the reported platform close time where available and the
+processing time otherwise. Missing execution prices, original stops or PnL
+leave the affected aggregate NULL. A best-effort mark after reconnect is
+never treated as a booked fill. The report shares the position transaction.
+A report error is logged and isolated so a live position remains tracked.
+External positions outside the Worker still count toward the FTMO guard.
+
+```sql
+SELECT * FROM daily_stats WHERE account_id = ? ORDER BY trading_day DESC;
+```
 
 ## `positions` — Live position state
 

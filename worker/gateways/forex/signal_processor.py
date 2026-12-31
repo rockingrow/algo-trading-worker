@@ -326,7 +326,7 @@ class ForexSignalProcessor(BaseSignalProcessor):
       return True
     account = self.gateway.get_account() or {}
     margin_mode = account.get("margin_mode")
-    if margin_mode == MT5_MARGIN_MODE_HEDGING:
+    if account.get("hedged") is True or margin_mode == MT5_MARGIN_MODE_HEDGING:
       log.info(
         "[%s Process] FOREX_HEDGE_MODE verified: account margin_mode=%s (hedging).",
         self.name,
@@ -416,6 +416,8 @@ class ForexSignalProcessor(BaseSignalProcessor):
 
   @property
   def _account_id(self) -> str:
+    if self._gateway_value == "CTRADER":
+      return str(self.settings["ctrader_account_id"])
     return str(self.settings["mt5_login"])
 
   def _magic_for(self, strategy: str) -> Optional[int]:
@@ -450,11 +452,15 @@ class ForexSignalProcessor(BaseSignalProcessor):
   def _position_cdc_kwargs(self) -> Dict[str, Any]:
     return {
       "account_info_fn": self.gateway.get_account,
-      "account_name": self.settings.get("mt5_name"),
+      "account_name": self.settings.get(
+        "ctrader_name" if self._gateway_value == "CTRADER" else "mt5_name"
+      ),
       "strategy_magic_map": self.settings.setdefault("strategy_magic_map", {}),
     }
 
   def _ensure_connected(self) -> bool:
+    if getattr(self.gateway, "managed_session", False) is True:
+      return self.gateway.is_connected()
     return _ensure_gateway_connected(
       self.gateway,
       self.ctx.notifier,
@@ -466,6 +472,13 @@ class ForexSignalProcessor(BaseSignalProcessor):
   def _is_connected(self) -> bool:
     return self.gateway.is_connected()
 
+  def is_ready(self) -> bool:
+    return bool(
+      super().is_ready()
+      and self.settings.get("strategy_magic_map")
+      and getattr(self.gateway, "is_ready", self.gateway.is_connected)()
+    )
+
   @property
   def _weekend_trading(self) -> bool:
     return bool(self.settings.get("forex_weekend_trading"))
@@ -474,19 +487,20 @@ class ForexSignalProcessor(BaseSignalProcessor):
     weekend_trading = self._weekend_trading
     if weekend_trading:
       log.info("[FOREX] Weekend trading is on: the connection is kept 24/7.")
-    threading.Thread(
-      target=_health_thread,
-      args=(
-        self.gateway,
-        self.ctx.notifier,
-        self.gateway.get_account_footer,
-        stop_event,
-        log,
-        weekend_trading,
-      ),
-      name="forex-health",
-      daemon=True,
-    ).start()
+    if getattr(self.gateway, "managed_session", False) is not True:
+      threading.Thread(
+        target=_health_thread,
+        args=(
+          self.gateway,
+          self.ctx.notifier,
+          self.gateway.get_account_footer,
+          stop_event,
+          log,
+          weekend_trading,
+        ),
+        name="forex-health",
+        daemon=True,
+      ).start()
 
     job = self.gateway.create_close_detection_job(
       # The bound method, not its result: the magic map is broker-owned and
@@ -499,7 +513,10 @@ class ForexSignalProcessor(BaseSignalProcessor):
       weekend_trading=weekend_trading,
     )
     if job is not None:
-      job.start(stop_event=stop_event)
+      if getattr(self.gateway, "managed_session", False) is True:
+        job.start(stop_event=stop_event, serialize=self._serialized)
+      else:
+        job.start(stop_event=stop_event)
 
     # Durability backstop: the close-detection job above only reports closes the
     # *terminal* initiated — a position closed by our own order_send (e.g. a TP1
@@ -614,6 +631,7 @@ class ForexSignalProcessor(BaseSignalProcessor):
       gateway_return_code=0,
       comment=comment,
       message=None,  # no originating signal JSON
+      signal_uxid=getattr(pos, "signal_uxid", None),
       strategy_code=getattr(pos, "magic", None),
       market_type=self._market_type,
     )
@@ -681,6 +699,8 @@ class ForexSignalProcessor(BaseSignalProcessor):
   def _flat_db_match_keys(self, db_pos: dict) -> set:
     # Check both ref_id and ref_source_id so re-ticketed positions (after a
     # partial close) still match the live ticket.
+    if getattr(getattr(self, "gateway", None), "stable_tickets", False) is True:
+      return {str(db_pos["ref_source_id"])}
     return {
       str(k)
       for k in (db_pos.get("ref_id"), db_pos.get("ref_source_id"))

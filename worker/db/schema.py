@@ -63,6 +63,25 @@ _POSITIONS_TABLE = """
     )
 """
 
+_DAILY_STATS_TABLE = """
+    CREATE TABLE IF NOT EXISTS daily_stats (
+        account_id TEXT NOT NULL,
+        trading_day TEXT NOT NULL,
+        currency TEXT NOT NULL,
+        reference_balance REAL,
+        opened_count INTEGER NOT NULL DEFAULT 0,
+        closed_count INTEGER NOT NULL DEFAULT 0,
+        exit_count INTEGER NOT NULL DEFAULT 0,
+        gross_profit REAL DEFAULT 0,
+        gross_loss REAL DEFAULT 0,
+        net_pnl REAL DEFAULT 0,
+        total_r REAL DEFAULT 0,
+        total_loss_pct REAL DEFAULT 0,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(account_id, trading_day)
+    )
+"""
+
 _POSITION_LOGS_TABLE = """
     CREATE TABLE IF NOT EXISTS position_logs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -264,6 +283,10 @@ _RETROFIT_COLUMNS = (
   ("positions", "sync_version", "INTEGER NOT NULL DEFAULT 0"),
   # Entry size relative to the signal's own; NULL (an older row) reads as 1.
   ("positions", "quantity_scale", "REAL"),
+  # The TP1 update overwrites gateway_message. Keep the original execution
+  # terms separately so a later exit can still report its share of R.
+  ("positions", "initial_sl", "REAL"),
+  ("positions", "sizing_base", "REAL"),
   ("position_logs", "attempt_outcome", "TEXT NOT NULL DEFAULT 'EXECUTED'"),
 )
 
@@ -281,6 +304,7 @@ def _ensure_retrofit_columns(conn) -> None:
 
 def _create_tables(conn) -> None:
   conn.execute(_POSITIONS_TABLE)
+  conn.execute(_DAILY_STATS_TABLE)
   conn.execute(_POSITION_LOGS_TABLE)
   conn.execute(_NOTIFICATIONS_TABLE)
   conn.execute(_NOTIFICATIONS_INDEX)

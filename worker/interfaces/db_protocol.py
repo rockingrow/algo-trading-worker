@@ -19,6 +19,7 @@ client depends on the narrowest contract it needs (Interface Segregation):
 
 from typing import Any, Dict, Iterable, List, Optional, Protocol
 
+from worker.db.daily_stats import ExitFill
 from worker.schemas.cycle_schema import CycleStatusEnum
 from worker.schemas.notification_schema import (
   NotificationChannelEnum,
@@ -31,6 +32,7 @@ from worker.schemas.position_schema import PositionStatusEnum
 class PositionStoreProtocol(Protocol):
   """Position lookups + status updates used by SignalHandler and close jobs."""
 
+  def has_unsettled_entry(self, market_type: str) -> bool: ...
   def get_open_positions_by_strategy(
     self, strategy: str, symbol: str, signal_uxid: Optional[str] = None
   ) -> List[Dict[str, Any]]: ...
@@ -49,6 +51,7 @@ class PositionStoreProtocol(Protocol):
     gateway_return_code: Optional[int] = None,
     comment: Optional[str] = None,
     message: Optional[str] = None,
+    fills: tuple[ExitFill, ...] = (),
   ) -> bool: ...
 
 
@@ -103,6 +106,7 @@ class TerminalCloseStoreProtocol(Protocol):
     gateway_return_code: Optional[int] = None,
     comment: Optional[str] = None,
     message: Optional[str] = None,
+    fills: tuple[ExitFill, ...] = (),
   ) -> bool: ...
   def log_position(
     self,

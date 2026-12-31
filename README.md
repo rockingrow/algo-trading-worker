@@ -7,12 +7,17 @@ trading signals from the central Broker over NATS, executes them on a real
 trading platform, records every position in a local SQLite database, and
 publishes the result back to the Broker.
 
-Two markets share one pipeline, selected by `MARKET_TYPE`:
+Two markets share one pipeline. Set **MARKET_TYPE** in **.env** to exactly **mt5**, **ctrader** or **crypto**.
 
 | Market | Gateway | Runs on |
 | --- | --- | --- |
 | `FOREX` | MetaTrader 5 terminal (`worker/gateways/forex/mt5/`) | **Windows only**, in its own OS process |
+| `FOREX` | cTrader Open API (`ctrader`, demo only) | Linux container or local thread. Signal delivery requires Broker support for `CTRADER`. |
 | `CRYPTO` | Binance USDⓈ-M futures (`worker/gateways/crypto/binance/`) | Any OS, in a background thread |
+
+For FTMO 2-Step Swing, read the [startup and entry checks](docs/ftmo.md).
+Both FOREX gateways use the same opt-in guard. Use `make config PROP=ftmo`
+to prepare the separate account profile and `make preflight` to validate it.
 
 ## How it works
 
@@ -27,19 +32,22 @@ repaired rather than left stuck. See [Architecture](docs/architecture.md) for th
 
 ## Quick start
 
-**Requirements:** Python ≥ 3.10 and [`uv`](https://docs.astral.sh/uv/). FOREX additionally needs
-Windows with the MetaTrader 5 terminal installed and **Allow Algo Trading** enabled under
-*Options → Expert Advisors*.
+Use Python 3.10 or later with [uv](https://docs.astral.sh/uv/). MT5 requires Windows
+and its own configured terminal. Use a separate deployment per account.
 
-```bash
-uv sync      # create the virtual environment and install dependencies
-make init    # interactive .env bootstrap
-make start   # run the worker
-```
+~~~sh
+uv sync --dev
+make init                     # shared .env values and required MARKET_TYPE
+make config ACCOUNT=1         # once, if config/account.toml is missing
+make config GATEWAY=mt5       # or ctrader or crypto, matching .env
+~~~
 
-`make init` creates `.env` from [`.env.example`](.env.example), or updates an existing one in
-place. It offers a default for every variable, prompts only for the credentials of the chosen
-`MARKET_TYPE`, and writes a timestamped `.env.bak-*` backup before each update.
+Fill in the [account template](config/account.example.toml) and the selected
+gateway file. Set up the [fund profile](docs/ftmo.md) when applicable. Run
+**make preflight** before **make start** or follow the [container runbook](docs/containers.md).
+An existing deployment needs its original SQLite state and a
+[configuration migration](docs/configuration.md). For cTrader, complete the
+[demo authorization](docs/ctrader.md) before starting the listener.
 
 `NATS_URL`, `NATS_USER` and `NATS_TOKEN` come from whoever runs the broker: their Telegram bot
 prints the three lines when it adds your worker (`/admin_worker_add`). The key works for one
@@ -51,7 +59,7 @@ management chat; it then receives nothing more, and open positions stay open.
 broker. Logs are printed to the console.
 
 > [!WARNING]
-> This worker places **real orders**. Use the Binance testnet (`CRYPTO_TESTNET=true`) or a demo
+> This worker places **real orders**. Use the Binance testnet (`crypto.testnet = true`) or a demo
 > MT5 account until you have verified your configuration.
 
 ## Documentation
@@ -60,6 +68,9 @@ broker. Logs are printed to the console.
 | --- | --- |
 | System overview, project structure, process lifecycle and watchdog | [docs/architecture.md](docs/architecture.md) |
 | Settings and environment variables | [docs/configuration.md](docs/configuration.md) |
+| Container deployment and Binance cutover | [docs/containers.md](docs/containers.md) |
+| FTMO 2-Step Swing risk limits and preflight | [docs/ftmo.md](docs/ftmo.md) |
+| FOREX / cTrader demo and OAuth | [docs/ctrader.md](docs/ctrader.md) |
 | Signal actions, entry sizing, scale-in, cycle notifications | [docs/signal-execution.md](docs/signal-execution.md) |
 | Design decisions: strategy isolation, entry guards, exposure cap | [docs/design-decisions.md](docs/design-decisions.md) |
 | `ADMIN` subject: `FLAT`, `BLOCK_SIGNAL` / `ALLOW_SIGNAL` | [docs/nats-admin.md](docs/nats-admin.md) |

@@ -1,7 +1,29 @@
-.PHONY: init install install-dev run dev test format lint fix lock-check check
+ifneq ($(GATEWAY),)
+export WORKER_GATEWAY := $(GATEWAY)
+endif
+ifneq ($(NAME),)
+export WORKER_NAME := $(NAME)
+endif
+
+.PHONY: config start ctrader-auth ctrader-check init install install-dev run dev test format lint fix lock-check check
+
+.PHONY: preflight
+preflight:
+	uv run python -m scripts.config --check
+
+config: export CONFIG_ACCOUNT := $(ACCOUNT)
+config: export CONFIG_PROP := $(PROP)
+config: export CONFIG_FROM_ENV := $(FROM_ENV)
+config: export CONFIG_FORCE := $(FORCE)
+config:
+	uv run python -m scripts.config $(if $(or $(ACCOUNT),$(GATEWAY),$(PROP)),--generate,--check)
+
+ctrader-auth ctrader-check: export WORKER_GATEWAY := ctrader
+ctrader-auth ctrader-check:
+	uv run python -m worker.gateways.forex.ctrader.cli $@
 
 init:
-	uv run python scripts/init_env.py
+	uv run python -m scripts.init_env
 
 install:
 	uv sync
@@ -10,12 +32,10 @@ install-dev:
 	uv sync --dev
 
 start:
-	@set -a; [ -f .env ] && . ./.env; set +a; \
-	uv run python -m uvicorn worker.main:app --host "$${APP_HOST:-0.0.0.0}" --port "$${APP_PORT:-8000}" --log-level info
+	uv run python -m worker.main
 
 dev:
-	@set -a; [ -f .env ] && . ./.env; set +a; \
-	uv run python -m uvicorn main:app --reload --app-dir worker --host "$${APP_HOST:-0.0.0.0}" --port "$${APP_PORT:-8000}" --reload-include "*.py" --reload-include ".env"
+	uv run python -m worker.main --reload
 
 # Must run before any `uv run`, which relocks silently and hides a stale uv.lock.
 lock-check:

@@ -1,10 +1,15 @@
 # FOREX (MetaTrader 5)
 
-The FOREX gateway: module flow, the order-send retry, the executor primitives and weekend handling. FOREX runs on **Windows only**.
+This page covers the Windows-only MT5 module. [cTrader demo](ctrader.md) shares the FOREX executor, lot sizing and stop validator. Its session, streamed prices and server-side fills use the Open API.
+
+For a protected Windows account, verify the [FTMO configuration](ftmo.md)
+with `make preflight` or `make preflight GATEWAY=mt5`. The child verifies
+its settings against the parent and reports readiness every five seconds.
+MT5 responses PLACED and DONE_PARTIAL require position reconciliation.
 
 ## FOREX Gateway Module Flow (`worker/gateways/forex/`)
 
-How the FOREX files wire together at runtime. `ForexSignalProcessor` is the hub: it builds the platform gateway via `PlatformFactory` (today an `MT5Gateway` — the **only** MT5-coupled code), wraps it in a platform-agnostic `ForexExecutor` (with `LotSizer` + `StopValidator`), formats messages via `ForexMessagePresenter`, and starts the background jobs. The `MT5Gateway` owns the terminal connection (`bridge`) and symbol resolution (`SymbolResolver`). The handler and market strategy are market-agnostic and shared with CRYPTO. Solid arrows are the live signal path; dotted arrows are composition (who builds/owns whom).
+`ForexSignalProcessor` builds the selected platform via `PlatformFactory`, wraps it in `ForexExecutor`, formats messages via `ForexMessagePresenter` and starts the background jobs. On MT5 the gateway owns the terminal connection and symbol resolution. Solid arrows show the signal path and dotted arrows show composition.
 
 ```mermaid
 graph TD
@@ -130,7 +135,7 @@ notified loudly, because such a position may carry no stop.
 | `close_single_position(pos, reason)` | Admin FLAT — closes one position by position object |
 | `get_open_positions(symbol, strategy?)` | Pre-flight guard in all groups |
 | `get_all_open_positions(strategy?)` | Admin FLAT — all positions, by strategy |
-| `convert_quantity_to_lots(symbol, quantity)` | Entry & TP1 volume calc |
+| `convert_quantity_to_lots(symbol, quantity)` | TP1 payload conversion |
 | `normalize_volume(symbol, volume)` | Rounds/clamps volume to broker lot step & limits |
 
 Risk-based entry sizing (`calculate_lot_size`) and lot-step rounding live in the `LotSizer` collaborator; `_resolve_entry_volume` invokes it internally during `open_position`.

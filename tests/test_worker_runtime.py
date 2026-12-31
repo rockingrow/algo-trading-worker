@@ -155,3 +155,26 @@ def test_forex_worker_main_uses_forex_processor(monkeypatch):
 
   assert captured["factory"] is ForexSignalProcessor
   assert captured["label"] == "FOREX"
+
+
+def test_child_process_heartbeat_without_terminal(tmp_path, monkeypatch):
+  import time
+
+  from helpers import offline_child
+
+  from worker.process_manager import WorkerProcessManager
+
+  monkeypatch.chdir(tmp_path)
+  manager = WorkerProcessManager({}, offline_child)
+  assert not manager.ready
+  manager.start()
+  try:
+    deadline = time.monotonic() + 10
+    while manager.is_alive and not manager.ready and time.monotonic() < deadline:
+      time.sleep(0.05)
+    assert manager.ready
+    manager._stop_event.ready_at.value = time.monotonic() - 20
+    assert not manager.ready
+  finally:
+    manager.stop()
+  assert not manager.is_alive

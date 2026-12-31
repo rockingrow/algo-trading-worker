@@ -547,3 +547,14 @@ def test_the_quantity_scale_of_an_entry_is_read_back_for_its_exits(repo):
   )
   (row,) = repo.get_open_positions_by_strategy("s", "XAUUSD")
   assert row["quantity_scale"] == 0.5
+
+
+def test_unknown_entry_blocks_across_repository_restart_and_settles(repo):
+  repo.verify_trading_store()
+  _attempt(repo, action="TP2", signal_id="exit")
+  assert not repo.has_unsettled_entry("FOREX")
+  log_id = _attempt(repo, action="SHORT")
+  assert PositionRepository().has_unsettled_entry("FOREX")
+  assert not repo.has_unsettled_entry("CRYPTO")
+  repo.finalize_signal_attempt(log_id, attempt_outcome="EXECUTED")
+  assert not repo.has_unsettled_entry("FOREX")

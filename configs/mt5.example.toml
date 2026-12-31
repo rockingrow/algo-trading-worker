@@ -1,0 +1,18 @@
+gateway = "mt5"
+
+# !!! WARNING / ERROR !!! Startup stops if the fund file is missing or the
+# stop loss reaches 1% of capital (or live equity) or the daily limit. See docs/ftmo.md.
+prop_enabled = false
+prop_firm = "ftmo"
+
+[forex]
+server = ""
+login = 0
+password = ""
+# path = "C:/Program Files/MetaTrader 5/terminal64.exe"
+name = ""
+hedge_mode = false
+allow_multi_strategy_per_symbol = false
+allow_multi_positions_per_symbol = false
+weekend_trading = false
+max_risk_ratio = 0.0

@@ -273,3 +273,12 @@ def test_a_refused_key_is_explained_once_until_it_works_again():
   asyncio.run(subscriber._on_reconnect())
   asyncio.run(subscriber._on_error(refused))
   assert sum("revoked" in message for message in told) == 2
+
+
+def test_subscriber_reconnect_requests_a_replay_without_publisher_disconnect():
+  import threading
+
+  replay = threading.Event()
+  sub = NATSSubscriber("nats://offline", "worker", "fake", on_resubscribed=replay.set)
+  asyncio.run(sub._on_reconnect())
+  assert replay.wait(2)

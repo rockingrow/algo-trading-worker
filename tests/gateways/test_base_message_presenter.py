@@ -123,6 +123,14 @@ NOT_SHOWN = {
   "crypto_api_key",
   "crypto_api_secret",
   "crypto_account_id",
+  "ctrader_client_id",
+  "ctrader_client_secret",
+  "ctrader_login",
+  "ctrader_account_id",
+  "ctrader_token_file",
+  "ctrader_redirect_uri",
+  "ctrader_env",  # Demo only, shown in the account footer.
+  "ctrader_name",
   "telegram_bot_token",
   "telegram_chat_id",
   "telegram_chat_channel_id",
@@ -170,6 +178,7 @@ _FLIPPED = {
   "forex_allow_multi_positions_per_symbol",
   "forex_hedge_mode",
   "forex_weekend_trading",
+  "prop_enabled",
   "crypto_testnet",
   "crypto_hedge_mode",
   "crypto_allow_multi_strategy_per_symbol",
@@ -194,7 +203,7 @@ def test_startup_shows_every_setting_that_is_not_listed_as_left_out(market):
   presenter = {"forex": ForexMessagePresenter, "crypto": CryptoMessagePresenter}[market]
   other = {
     "forex": ("crypto_", "use_custom_leverage", "max_leverage", "min_leverage"),
-    "crypto": ("forex_",),
+    "crypto": ("forex_", "ftmo_", "prop_"),
   }[market]
   base = _startup_settings()
   before = presenter.startup(base, "FOOTER")

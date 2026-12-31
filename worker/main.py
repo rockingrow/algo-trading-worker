@@ -1,16 +1,17 @@
 """
-worker/main.py — Entry point for the MT5 Trading Worker process.
+worker/main.py — Entry point for the Trading Worker process.
 """
 
 from __future__ import annotations
 
 import multiprocessing
+import sys
 
 import uvicorn
 
 from worker.app import create_app
 from worker.logger import get_logger
-from worker.settings import MarketTypeEnum, settings
+from worker.settings import settings
 
 log = get_logger("worker")
 
@@ -24,12 +25,9 @@ def main() -> None:
 
   log.info("Starting Algo Trading Worker v1.0 (market=%s)", settings.market_type.value)
   log.info("API Server -> http://%s:%d", settings.web.host, settings.web.port)
-  if settings.market_type == MarketTypeEnum.FOREX:
-    log.info(
-      "MT5 Server -> %s (login: %s)", settings.forex.server, settings.forex.login
-    )
-  else:
-    log.info("Crypto Exchange -> %s", settings.crypto.exchange.value)
+  from worker.gateways.registry import module_for
+
+  log.info("Gateway: %s", module_for(settings.flat_dump()).platform)
 
   import copy
 
@@ -60,8 +58,19 @@ def main() -> None:
   log_config["loggers"]["uvicorn"]["handlers"].append("file_default")
   log_config["loggers"]["uvicorn.access"]["handlers"].append("file_access")
 
+  reload = "--reload" in sys.argv
   uvicorn.run(
-    app,
+    "worker.main:app" if reload else app,
+    reload=reload,
+    reload_includes=[
+      "*.py",
+      ".env",
+      "configs/*.toml",
+      "configs/props/*.toml",
+      "config/account.toml",
+    ]
+    if reload
+    else None,
     host=settings.web.host,
     port=settings.web.port,
     log_level=settings.logging.level.lower(),

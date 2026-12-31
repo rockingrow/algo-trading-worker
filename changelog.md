@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Required lowercase MARKET_TYPE (crypto, ctrader, mt5), shared .env settings, gateway-only TOML files, config/account.toml and docker-compose.yml. Existing deployments must migrate before starting. The configuration command validates the selected account offline by default.
+- Entry sizing from a fixed trading balance across restarts or current platform equity with USE_ACCOUNT_EQUITY=true. Signal quantity and equity flags cannot override the selected base. Exit sizing retains its previous rules.
+- FTMO 2-Step Swing protection on MT5 and demo cTrader. A per-order 1% cutoff and configurable max_daily_loss replace the previous single daily percentage. CLI and Compose share startup validation. The executor checks total stop exposure again before sending.
+- A per-account daily_stats table records position counts, realized gains and losses, volume-weighted R and loss percentage. Unknown values remain NULL.
+- MT5 readiness heartbeat, protected account and terminal checks, a SQLite health check for protected profiles, and reconciliation for placed or partially filled MT5 orders. A subscriber reconnect requests signal replay even if the publisher remained connected. Shutdown drains pending NATS tasks before closing the event loop.
+- Gateway selection, per-worker TOML generation, migration from Binance or MT5 dotenv files and separate non-root Compose services with persistent account state. Binance uses its existing order adapter.
+- A demo-only cTrader Open API adapter for FOREX, with OAuth setup, account checks, token renewal, protected market orders, position-scoped exits and server-close reconciliation. The Broker must accept `CTRADER` before end-to-end signal testing.
+- Worker liveness at `/healthz` and readiness for threaded modules at `/readyz`. Readiness requires a Broker ACK.
+
 ## [1.3.4] - 2026-12-28
 
 ### Added

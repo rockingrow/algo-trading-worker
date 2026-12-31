@@ -144,6 +144,9 @@ class NATSSubscriber:
       outage_cb=self._on_outage,
     )
 
+  def is_listening(self) -> bool:
+    return self._subscribed.is_set() and self._client.is_connected
+
   def _notify(self, message_text: str) -> None:
     """Enqueue a management notification via the outbox (fast SQLite INSERT,
     safe to call directly from async NATS callbacks without blocking the loop)."""
@@ -189,6 +192,8 @@ class NATSSubscriber:
     self._login_refused = False
     self._outage_errors.clear()
     logger.info("NATS reconnected to %s", self.url)
+    # Signals may have been missed even when the publisher stayed connected.
+    _run_in_thread(self._on_resubscribed, "nats-subscriber-reconnect-announce")
     self._notify(
       f"<pre>{BROKER} [Connected] NATS Worker to Broker\nEndpoint: {self.url}{self._footer}</pre>"
     )

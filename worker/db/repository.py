@@ -26,6 +26,7 @@ from contextlib import contextmanager
 from typing import Iterable, Iterator, Optional
 
 from worker.db.connection import connect
+from worker.db.daily_stats import DailyStats, ExitFill
 from worker.db.errors import PositionStoreUnavailableError
 from worker.logger import get_logger
 from worker.schemas.cycle_schema import CycleStatusEnum, merge_status
@@ -57,6 +58,28 @@ class _SqliteRepository:
 
 class PositionRepository(_SqliteRepository):
   """Reads/writes trade positions and the append-only position log."""
+
+  def __init__(
+    self, db_file: Optional[str] = None, *, stats: Optional[DailyStats] = None
+  ):
+    super().__init__(db_file)
+    self.stats = stats
+
+  def verify_trading_store(self) -> None:
+    """Refuse a damaged or incomplete account database before subscribing."""
+    with self._connect() as conn:
+      if conn.execute("PRAGMA quick_check").fetchone() != ("ok",):
+        raise PositionStoreUnavailableError("SQLite quick_check failed")
+      if conn.execute("PRAGMA journal_mode").fetchone() != ("wal",):
+        raise PositionStoreUnavailableError("SQLite WAL unavailable")
+      conn.execute(
+        "SELECT ref_source_id, signal_uxid, sync_version FROM positions LIMIT 0"
+      )
+      conn.execute("SELECT account_id, trading_day FROM daily_stats LIMIT 0")
+      conn.execute("SELECT attempt_outcome, signal_id FROM position_logs LIMIT 0")
+      conn.execute("SELECT position_id, signal FROM pending_exits LIMIT 0")
+      conn.execute("BEGIN IMMEDIATE")
+      conn.rollback()
 
   @staticmethod
   def _row_to_dict(row: sqlite3.Row) -> dict:
@@ -283,6 +306,18 @@ class PositionRepository(_SqliteRepository):
       )
       return False
 
+  def has_unsettled_entry(self, market_type: str) -> bool:
+    """Fail closed on read errors. A lost order response can still become a fill."""
+    with self._connect() as conn:
+      return (
+        conn.execute(
+          """SELECT 1 FROM position_logs WHERE market_type = ?
+           AND attempt_outcome = ? AND upper(action) IN ('LONG', 'SHORT') LIMIT 1""",
+          (market_type, AttemptOutcomeEnum.ATTEMPTING.value),
+        ).fetchone()
+        is not None
+      )
+
   def stale_signal_attempts(
     self, older_than_seconds: int = 120, market_type: Optional[str] = None
   ) -> list:
@@ -337,6 +372,8 @@ class PositionRepository(_SqliteRepository):
     signal_id: Optional[str] = None,
     signal_uxid: Optional[str] = None,
     quantity_scale: Optional[float] = None,
+    initial_sl: Optional[float] = None,
+    sizing_base: Optional[float] = None,
   ) -> None:
     """Insert a single positions row at ``status``. ref_source_id is seeded from
     ref_id (they diverge later only when a partial close re-tickets the order).
@@ -346,8 +383,8 @@ class PositionRepository(_SqliteRepository):
       cursor = conn.cursor()
       cursor.execute(
         """
-              INSERT INTO positions (ref_source_id, ref_id, signal_id, signal_uxid, strategy, symbol, action, volume, opened_price, status, gateway_return_code, comment, gateway_message, strategy_code, market_type, quantity_scale)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              INSERT INTO positions (ref_source_id, ref_id, signal_id, signal_uxid, strategy, symbol, action, volume, opened_price, status, gateway_return_code, comment, gateway_message, strategy_code, market_type, quantity_scale, initial_sl, sizing_base)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           """,
         # Broker-native price, no rounding — see log_position for the rationale.
         (
@@ -367,8 +404,12 @@ class PositionRepository(_SqliteRepository):
           strategy_code,
           market_type,
           quantity_scale,
+          initial_sl,
+          sizing_base,
         ),
       )
+      if self.stats and status == "OPENED":
+        self.stats.record(conn, base=sizing_base)
       conn.commit()
 
   def insert_position(
@@ -387,6 +428,8 @@ class PositionRepository(_SqliteRepository):
     signal_id: Optional[str] = None,
     signal_uxid: Optional[str] = None,
     quantity_scale: Optional[float] = None,
+    initial_sl: Optional[float] = None,
+    sizing_base: Optional[float] = None,
   ):
     try:
       self._insert_position_row(
@@ -405,6 +448,8 @@ class PositionRepository(_SqliteRepository):
         signal_id=signal_id,
         signal_uxid=signal_uxid,
         quantity_scale=quantity_scale,
+        initial_sl=initial_sl,
+        sizing_base=sizing_base,
       )
       logger.debug(
         f"Position inserted: ref_source_id={ref_id}, symbol={symbol}, action={action}"
@@ -481,12 +526,21 @@ class PositionRepository(_SqliteRepository):
     gateway_return_code: Optional[int] = None,
     comment: Optional[str] = None,
     message: Optional[str] = None,
+    fills: tuple[ExitFill, ...] = (),
   ) -> bool:
     """Move an active row to *status*. True when a row changed, False when no
     OPENED/TP1 row carries *ref_source_id* (already closed, or never tracked)."""
     try:
       with self._connect() as conn:
         cursor = conn.cursor()
+        if self.stats:
+          conn.execute("BEGIN IMMEDIATE")
+          conn.row_factory = sqlite3.Row
+          prior = conn.execute(
+            """SELECT action, volume, opened_price, initial_sl, sizing_base, status
+               FROM positions WHERE ref_source_id = ? AND status IN ('OPENED','TP1')""",
+            (ref_source_id,),
+          ).fetchall()
         cursor.execute(
           """
                 UPDATE positions
@@ -513,6 +567,12 @@ class PositionRepository(_SqliteRepository):
             ref_source_id,
           ),
         )
+        if self.stats and cursor.rowcount == 1:
+          previous = prior[0]
+          if previous["status"] != status.value and status != PositionStatusEnum.OPENED:
+            self.stats.record(
+              conn, row=previous, fills=fills, closed=status != PositionStatusEnum.TP1
+            )
         conn.commit()
         if cursor.rowcount == 0:
           # ref_source_id is not unique across the table's history, and a close

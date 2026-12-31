@@ -1,0 +1,13 @@
+**
+!pyproject.toml
+!uv.lock
+!README.md
+!worker/**/*.py
+!tests/**/*.py
+!scripts/*.py
+!config/account.example.toml
+!.env.example
+!configs/*.example.toml
+!configs/props/*.example.toml
+!examples/nats/**/*.json
+worker/**/__pycache__/

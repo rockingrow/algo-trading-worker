@@ -116,6 +116,7 @@ class NatsClient:
   # ── Supervisor ────────────────────────────────────────────────────────── #
 
   async def _run(self, body: Callable[..., Awaitable[None]]) -> None:
+    self._loop = asyncio.get_running_loop()
     while not self._stop_event.is_set():
       try:
         await self._run_one_client(body)
@@ -220,10 +221,10 @@ class NatsClient:
     body: Callable[..., Awaitable[None]],
     thread_name: str = "nats-loop",
   ) -> None:
-    loop = asyncio.new_event_loop()
-    self._loop = loop
+    # A failed reconnect can leave nats-py flush tasks behind. asyncio.run
+    # cancels and awaits them before closing this thread's private loop.
     self._thread = threading.Thread(
-      target=loop.run_until_complete,
+      target=asyncio.run,
       args=(self._run(body),),
       name=thread_name,
       daemon=True,

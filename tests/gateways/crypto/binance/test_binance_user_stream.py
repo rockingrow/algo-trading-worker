@@ -337,3 +337,22 @@ def test_keepalive_forbidden_backs_off_without_reconnect():
   next_ka, ok = asyncio.run(stream._keepalive_check(client, now=100.0))
   assert next_ka == 100.0 + _KEEPALIVE_RETRY
   assert ok is False
+
+
+def test_partial_order_profit_never_masquerades_as_the_total():
+  frame = _frame(
+    {
+      "s": "BTCUSDT",
+      "X": "FILLED",
+      "ot": "STOP_MARKET",
+      "ap": "60000",
+      "z": "2",
+      "l": "1",
+      "rp": "100",
+      "T": 1800000000000,
+    }
+  )
+  event = parse_order_trade_update(frame)
+  assert event.realized_pnl is None and event.filled_at == 1800000000
+  frame["o"].pop("rp")
+  assert parse_order_trade_update(frame).realized_pnl is None

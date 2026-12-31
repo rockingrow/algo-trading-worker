@@ -15,6 +15,7 @@ when the broker re-tickets a position after a partial close.
 
 from typing import Any, Callable, Dict, Optional
 
+from worker.db.daily_stats import ExitFill
 from worker.db.errors import PositionStoreUnavailableError
 from worker.gateways.market_strategy import BaseMarketStrategy
 from worker.interfaces.db_protocol import PositionStoreProtocol
@@ -432,6 +433,15 @@ class SignalHandler:
           ref_source_id=pos["ref_source_id"],
           status=PositionStatusEnum.FORCED_CLOSED,
           closed_price=cleanup_price,
+          fills=(
+            ExitFill(
+              cleanup_price,
+              pos.get("volume") if pos.get("status") == "OPENED" else None,
+              cleanup_profit,
+            ),
+          )
+          if len(db_stale) == 1
+          else (),
           gateway_return_code=cleanup_retcode,
           comment=comment,
         )

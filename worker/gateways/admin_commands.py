@@ -21,6 +21,7 @@ from typing import Any, Dict, Optional
 
 from pydantic import ValidationError
 
+from worker.db.daily_stats import ExitFill
 from worker.db.errors import PositionStoreUnavailableError
 from worker.gateways.errors import PositionsUnavailableError
 from worker.gateways.pending_exits import NOT_CONNECTED
@@ -343,6 +344,7 @@ class AdminCommandsMixin:
           status=PositionStatusEnum.FLATTED,
           ref_id=result.get("ticket"),
           closed_price=result.get("price"),
+          fills=(ExitFill.from_result(result),),
           gateway_return_code=result.get("retcode", 0),
           comment=result.get("comment", ""),
         )

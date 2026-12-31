@@ -17,6 +17,7 @@ broker-level isolation without a DB lookup.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from worker.gateways.config import ExecutionConfig
@@ -91,6 +92,11 @@ class ForexExecutor:
     self._db = db
     self._lot_sizer = LotSizer(config)
     self._stop_validator = StopValidator()
+    self._ftmo = None
+    if config.prop_enabled:
+      from worker.gateways.forex.ftmo import FtmoGuard
+
+      self._ftmo = FtmoGuard(config, gateway, db)
     self._strategy_magic_map: Dict[str, int] = strategy_magic_map or {}
 
   # ── Magic-number resolution ───────────────────────────────────────────── #
@@ -139,7 +145,10 @@ class ForexExecutor:
     return self._gateway.resolve_symbol(base_symbol)
 
   def _spec(self, base_symbol: str) -> Optional[SymbolSpec]:
-    return self._gateway.get_symbol_spec(self._gateway.resolve_symbol(base_symbol))
+    # Quantity conversion and TP1 rounding only need lot rules. A missing
+    # quote for converting tick value must never prevent a partial exit.
+    read = getattr(self._gateway, "get_volume_spec", self._gateway.get_symbol_spec)
+    return read(self._gateway.resolve_symbol(base_symbol))
 
   def convert_quantity_to_lots(self, symbol: str, quantity: float) -> float:
     return self._lot_sizer.convert_quantity_to_lots(self._spec(symbol), quantity)
@@ -148,19 +157,14 @@ class ForexExecutor:
     return self._lot_sizer.normalize_volume(self._spec(symbol), volume)
 
   def _resolve_capital(self, equity_sizing: Optional[bool] = None) -> Optional[float]:
-    """Capital base for risk sizing: the live account equity when equity sizing
-    is on for this entry, else the fixed configured capital. Returns ``None``
-    when equity is required but unavailable (caller falls back to the minimum
-    lot).
-
-    *equity_sizing* is the resolved decision from
-    :meth:`ExecutionConfig.resolve_equity_sizing`; ``None`` means no explicit
-    mode was expressed and the legacy ``CAPITAL`` base applies.
-    """
+    """Fixed account allocation or the gateway's current equity."""
     if not equity_sizing:
+      if self._config.balance is not None:
+        return self._config.balance
       return self._config.capital
     account = self._gateway.get_account()
-    return account.get("equity") if account else None
+    equity = account.get("equity") if account else None
+    return equity if equity and math.isfinite(equity) and equity > 0 else None
 
   # ── Position queries ──────────────────────────────────────────────────── #
 
@@ -240,7 +244,10 @@ class ForexExecutor:
       spec, side, tick, signal.sl, signal.take_profit
     )
 
-    requested_volume = self._resolve_entry_volume(signal, spec, price, sl)
+    sizing = {}
+    requested_volume = self._resolve_entry_volume(
+      signal, spec, price, sl, sizing=sizing
+    )
     volume = self._fit_volume_to_margin(symbol, side, requested_volume, price, spec)
     if volume is None:
       return TradeResult.fail(
@@ -254,6 +261,13 @@ class ForexExecutor:
     if over_risk is not None:
       logger.error(f"[open_position] {over_risk}")
       return TradeResult.fail(over_risk, volume=volume)
+
+    if self._ftmo:
+      reason = self._ftmo_check(signal, symbol, side, spec, price, sl, volume)
+      if reason:
+        return TradeResult.fail(
+          reason, volume=volume, failure=TradeFailureEnum.NOT_SENT
+        )
 
     comment = _entry_comment(
       signal.signal_uxid,
@@ -271,6 +285,8 @@ class ForexExecutor:
       magic=self._magic_for(signal.strategy),
       comment=comment,
     )
+    if sizing:
+      result["sizing_base"] = sizing["base"]
     if volume != requested_volume:
       # Report the cut the way a broker-widened stop is reported: the lot on the
       # trade's notification is not the lot sizing asked for, and a reduction
@@ -298,6 +314,38 @@ class ForexExecutor:
 
   # ── Risk ceiling ──────────────────────────────────────────────────────── #
 
+  def _ftmo_check(self, signal, symbol, side, spec, price, sl, volume=None):
+    if spec is None or not sl or not signal.sl or signal.sl <= 0:
+      return "FTMO requires a valid symbol and protective stop."
+    if not all(
+      math.isfinite(v) and v > 0
+      for v in (
+        price,
+        sl,
+        signal.sl,
+        spec.contract_size,
+        spec.tick_value,
+        spec.tick_size,
+        spec.volume_step,
+        spec.volume_min,
+      )
+    ):
+      return "FTMO invalid stop, price or contract."
+    if (side == SIDE_LONG and signal.sl >= price) or (
+      side == SIDE_SHORT and signal.sl <= price
+    ):
+      return "FTMO original stop has already been crossed."
+    intended = self._intended_lot(signal, spec, price, sl)
+    if not intended or not math.isfinite(intended) or intended <= 0:
+      return "FTMO cannot verify the intended lot."
+    final = volume is not None
+    if not final:
+      requested = self._resolve_entry_volume(signal, spec, price, sl)
+      volume = self._fit_volume_to_margin(symbol, side, requested, price, spec)
+    if volume is None:
+      return "FTMO cannot confirm sufficient free margin."
+    return self._ftmo.rejection(signal, symbol, side, volume, price, sl, final=final)
+
   def entry_risk_rejection(self, signal: SignalSchema) -> Optional[str]:
     """A reason to refuse *signal* because its lot would risk more than
     ``FOREX_MAX_RISK_RATIO`` times what was asked for, else ``None``.
@@ -319,7 +367,7 @@ class ForexExecutor:
     minimum that this check is about.
     """
     max_ratio = self._config.forex_max_risk_ratio
-    if max_ratio <= 0:
+    if max_ratio <= 0 and not self._ftmo:
       return None
     side = _ACTION_SIDE.get(signal.action.value)
     if side is None:
@@ -328,6 +376,8 @@ class ForexExecutor:
     symbol = self.get_symbol(signal.symbol)
     spec = self._gateway.get_symbol_spec(symbol)
     tick = self._gateway.get_tick(symbol)
+    if self._ftmo and (spec is None or tick is None or min(tick.bid, tick.ask) <= 0):
+      return "FTMO requires a current two-sided quote and symbol details."
     if spec is None:
       return self._risk_ceiling_rejection(signal, None, 0.0, None)
     if tick is None:
@@ -339,7 +389,10 @@ class ForexExecutor:
     sl, _ = self._stop_validator.validate_stops(
       spec, side, tick, signal.sl, signal.take_profit
     )
-    return self._risk_ceiling_rejection(signal, spec, price, sl)
+    reason = self._risk_ceiling_rejection(signal, spec, price, sl)
+    if self._ftmo and not reason:
+      return self._ftmo_check(signal, symbol, side, spec, price, sl)
+    return reason
 
   def _risk_ceiling_rejection(
     self,
@@ -420,6 +473,8 @@ class ForexExecutor:
     spec: Optional[SymbolSpec],
     price: float,
     sl: Optional[float],
+    *,
+    sizing=None,
   ) -> float:
     """Entry lot: risk-based when VOLUME_DECISION is on (min lot if no SL or
     equity unavailable), otherwise the signal's own quantity converted to lots.
@@ -458,15 +513,19 @@ class ForexExecutor:
 
     capital = self._resolve_capital(equity_sizing)
     if capital is None:
+      if self._ftmo or self._config.balance is not None:
+        from worker.gateways.errors import PositionsUnavailableError
+
+        raise PositionsUnavailableError("Live equity sizing unavailable")
       logger.error(
         "[open_position] Equity sizing requested but account equity unavailable — using min lot."
       )
       return 0.01
 
+    if sizing is not None:
+      sizing["base"] = capital
     volume = self._lot_sizer.calculate_lot_size(spec, price, sl, risk, capital)
-    capital_src = (
-      "account_equity" if equity_sizing else f"capital={self._config.capital}"
-    )
+    capital_src = "account_equity" if equity_sizing else f"balance={capital}"
     # Surface the widened stop explicitly: the lot below is smaller than the
     # signal's own SL would have produced, and that difference is what keeps the
     # position inside its risk budget.
@@ -532,10 +591,16 @@ class ForexExecutor:
     no account snapshot, or no symbol spec to round a replacement lot with.
     """
     required = self._gateway.calc_margin(symbol, side, volume, price)
+    if self._ftmo and (
+      not required or not math.isfinite(required) or required <= 0 or spec is None
+    ):
+      return None
     if required is None or required <= 0 or spec is None:
       return volume
 
     free = self._free_margin()
+    if self._ftmo and (not free or not math.isfinite(free) or free <= 0):
+      return None
     if free is None:
       return volume
 
@@ -554,6 +619,12 @@ class ForexExecutor:
       volume, self._lot_sizer.normalize_volume(spec, volume * budget / required)
     )
     affordable_margin = self._gateway.calc_margin(symbol, side, affordable, price)
+    if self._ftmo and (
+      not affordable_margin
+      or not math.isfinite(affordable_margin)
+      or affordable_margin <= 0
+    ):
+      return None
     if affordable_margin is not None and affordable_margin > budget:
       logger.error(
         f"[open_position] Insufficient free margin on {symbol}: lot {affordable} "
@@ -639,6 +710,8 @@ class ForexExecutor:
     here — MT5 reads each close's realized PnL from its own deal, so it never
     needs to value the close at the signal's price (see ``partial_close_position``).
     """
+    if self._ftmo and reason == "STALE_CLEANUP":
+      return TradeResult.fail("FTMO refuses to replace an existing position.")
     positions = filter_by_ticket(
       self.get_open_positions(symbol, strategy=strategy), position_ticket
     )

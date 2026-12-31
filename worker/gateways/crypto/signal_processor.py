@@ -20,6 +20,7 @@ import json
 import uuid
 from typing import Any, Dict, Optional
 
+from worker.db.daily_stats import ExitFill
 from worker.gateways.crypto.base import linear_realized_pnl
 from worker.gateways.crypto.binance.user_data_stream import (
   ExchangeCloseEvent,
@@ -328,6 +329,16 @@ class CryptoSignalProcessor(BaseSignalProcessor):
         status=_exchange_close_status(event.reason, row),
         ref_id=event.order_id,
         closed_price=event.close_price,
+        fills=(
+          ExitFill(
+            event.close_price,
+            event.close_volume,
+            event.realized_pnl,
+            getattr(event, "filled_at", None),
+          ),
+        )
+        if len(matched) == 1
+        else (),
         gateway_return_code=0,
         comment=close_comment,
       )

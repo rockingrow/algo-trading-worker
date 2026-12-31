@@ -1,0 +1,72 @@
+x-worker: &worker
+  build: .
+  init: true
+  stop_grace_period: 45s
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+
+services:
+  crypto:
+    <<: *worker
+    environment:
+      WORKER_GATEWAY: crypto
+    volumes:
+      - type: bind
+        source: ./.env
+        target: /data/.env
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./config/account.toml
+        target: /app/config/account.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - crypto-data:/data
+      - type: bind
+        source: ./configs/crypto.toml
+        target: /app/configs/crypto.toml
+        read_only: true
+        bind:
+          create_host_path: false
+  ctrader:
+    <<: *worker
+    environment:
+      WORKER_GATEWAY: ctrader
+      CTRADER_TOKEN_FILE: /data/ctrader.token.json
+    volumes:
+      - type: bind
+        source: ./.env
+        target: /data/.env
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./config/account.toml
+        target: /app/config/account.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - ctrader-data:/data
+      - type: bind
+        source: ./configs/props
+        target: /app/configs/props
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./configs/ctrader.toml
+        target: /app/configs/ctrader.toml
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  crypto-data:
+  ctrader-data:

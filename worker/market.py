@@ -1,10 +1,12 @@
 import asyncio
 import threading
 from abc import ABC, abstractmethod
+from copy import deepcopy
 
+from worker.gateways.registry import module_for
 from worker.logger import get_logger
 from worker.settings import WATCHDOG_INTERVAL, MarketTypeEnum
-from worker.worker_runtime import run_worker
+from worker.worker_runtime import WorkerThreadState, run_worker
 
 log = get_logger("worker.market")
 
@@ -20,9 +22,9 @@ class MarketOrchestrator(ABC):
 
 
 class GatewayProcessOrchestrator(MarketOrchestrator):
-  """Supervises a market's worker in a **child process** (FOREX only).
+  """Supervise the MT5 module in a child process.
 
-  FOREX requires GIL isolation because the MetaTrader5 C extension blocks the
+  MT5 requires GIL isolation because the MetaTrader5 C extension blocks the
   interpreter; spawning a child process keeps the FastAPI event loop responsive.
   Only the worker function, label, and process name differ between deployments —
   parameterizing those collapses what used to be two nearly identical classes.
@@ -39,6 +41,12 @@ class GatewayProcessOrchestrator(MarketOrchestrator):
     )
     self._label = label
     self._watchdog_task: asyncio.Task | None = None
+
+  def is_alive(self) -> bool:
+    return self._manager.is_alive and not self._manager.stopping
+
+  def is_ready(self) -> bool:
+    return self.is_alive() and self._manager.ready
 
   async def startup(self) -> None:
     await asyncio.to_thread(self._manager.start)
@@ -85,14 +93,31 @@ class ThreadGatewayOrchestrator(MarketOrchestrator):
     self._settings = settings_dict
     self._worker_fn = worker_fn
     self._label = label
-    self._stop_event = threading.Event()
+    self._stop_event = WorkerThreadState()
     self._thread: threading.Thread | None = None
     self._watchdog_task: asyncio.Task | None = None
 
+  def is_alive(self) -> bool:
+    return bool(
+      self._thread and self._thread.is_alive() and not self._stop_event.is_set()
+    )
+
+  def is_ready(self) -> bool:
+    processor = self._stop_event.processor
+    return bool(self.is_alive() and processor and processor.is_ready())
+
   def _spawn(self) -> threading.Thread:
+    # Each generation owns its jobs. Never clear a dead worker's stop signal.
+    state = self._stop_event = WorkerThreadState()
+
+    def run():
+      try:
+        self._worker_fn(deepcopy(self._settings), state)
+      finally:
+        state.set()
+
     t = threading.Thread(
-      target=self._worker_fn,
-      args=(self._settings, self._stop_event),
+      target=run,
       name=f"{self._label.lower()}-worker",
       daemon=True,
     )
@@ -100,8 +125,7 @@ class ThreadGatewayOrchestrator(MarketOrchestrator):
     return t
 
   async def startup(self) -> None:
-    self._stop_event.clear()
-    self._thread = await asyncio.to_thread(self._spawn)
+    self._thread = self._spawn()
     self._watchdog_task = asyncio.create_task(self._watchdog())
     log.info("[%s] Worker thread started.", self._label)
 
@@ -121,12 +145,10 @@ class ThreadGatewayOrchestrator(MarketOrchestrator):
   async def _watchdog(self) -> None:
     while True:
       await asyncio.sleep(WATCHDOG_INTERVAL)
-      if self._stop_event.is_set():
-        break
       if self._thread is not None and not self._thread.is_alive():
         log.warning("[%s] Worker thread died unexpectedly — restarting...", self._label)
         try:
-          self._thread = await asyncio.to_thread(self._spawn)
+          self._thread = self._spawn()
           log.info("[%s] Worker thread restarted successfully.", self._label)
         except Exception as exc:
           log.exception("[%s] Failed to restart worker thread: %s", self._label, exc)
@@ -153,7 +175,7 @@ def crypto_worker_main(settings_dict: dict, stop_event) -> None:
 
 def forex_worker_main(settings_dict: dict, stop_event) -> None:
   """
-  Entry point for the FOREX child process.
+  Entry point for the MT5 child process and cTrader worker thread.
 
   The full child lifecycle lives in :func:`worker.worker_runtime.run_worker`; this
   module only binds the FOREX platform processor. ``ForexSignalProcessor`` is
@@ -167,24 +189,13 @@ def forex_worker_main(settings_dict: dict, stop_event) -> None:
 
 
 def create_market_orchestrator(settings_dict: dict) -> MarketOrchestrator:
-  """Build the orchestrator for the configured market.
-
-  The market's worker function is imported lazily here so the other market's
-  dependencies are never loaded (the CRYPTO path never imports MetaTrader5, and
-  vice-versa).
-
-  FOREX runs in a child **process** (GIL isolation for the MetaTrader5 C
-  extension); CRYPTO runs in a background **thread** (pure-Python gateway needs
-  no isolation). Both markets are launched the same way via ``make start``.
-  """
-  market_type = settings_dict.get("market_type", MarketTypeEnum.FOREX)
-
-  if market_type == MarketTypeEnum.FOREX:
+  """Keep the native terminal isolated and pure network clients in threads."""
+  module = module_for(settings_dict)
+  entrypoint = (
+    forex_worker_main if module.market == MarketTypeEnum.FOREX else crypto_worker_main
+  )
+  if module.isolation == "process":
     return GatewayProcessOrchestrator(
-      settings_dict, forex_worker_main, label="FOREX", process_name="worker_forex"
+      settings_dict, entrypoint, label=module.market, process_name="worker_forex"
     )
-
-  if market_type == MarketTypeEnum.CRYPTO:
-    return ThreadGatewayOrchestrator(settings_dict, crypto_worker_main, label="CRYPTO")
-
-  raise ValueError(f"Unsupported MARKET_TYPE: {market_type!r}")
+  return ThreadGatewayOrchestrator(settings_dict, entrypoint, label=module.market)

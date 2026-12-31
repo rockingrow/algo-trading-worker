@@ -15,6 +15,8 @@ broker SDK) and a log label.
 from __future__ import annotations
 
 import multiprocessing
+import threading
+import time
 from typing import Callable, Optional
 
 from worker.context import WorkerContext
@@ -27,6 +29,12 @@ log = get_logger("worker.runtime")
 # Comfortably longer than any single broker call, so a row still in flight when
 # another market's worker starts is never reported.
 _UNRESOLVED_ATTEMPT_AGE = 120  # seconds
+
+
+class WorkerThreadState(threading.Event):
+  """Keep the health probe in process. MT5 still receives a plain process event."""
+
+  processor = None
 
 
 def _report_unresolved_attempts(
@@ -74,6 +82,38 @@ def _report_unresolved_attempts(
     log.exception("[%s Process] Could not notify unresolved signal attempts.", label)
 
 
+def _report_readiness(processor, stop_event):
+  """Sample inside the child, so a hung terminal cannot keep readiness green."""
+  while not stop_event.is_set():
+    try:
+      stop_event.ready_at.value = time.monotonic() if processor.is_ready() else 0
+    except Exception:
+      stop_event.ready_at.value = 0
+    stop_event.wait(5)
+
+
+def _start_readiness(processor, stop_event):
+  if isinstance(stop_event, WorkerThreadState):
+    stop_event.processor = processor
+  elif hasattr(stop_event, "ready_at"):
+    threading.Thread(
+      target=_report_readiness,
+      args=(processor, stop_event),
+      name="worker-readiness",
+      daemon=True,
+    ).start()
+
+
+def _check_child_settings(settings_dict, stop_event):
+  # Windows imports settings again on spawn. A changed DB path must not pair
+  # the parent's account credentials with a different SQLite file in the child.
+  if not hasattr(stop_event, "ready_at"):
+    return True
+  if not settings_dict.get("prop_enabled") and not settings.prop.enabled:
+    return True
+  return settings.flat_dump() == settings_dict
+
+
 def run_worker(
   processor_factory: Callable[[WorkerContext, dict], object],
   settings_dict: dict,
@@ -92,6 +132,11 @@ def run_worker(
     "[%s Process] Started (PID=%d)", label, multiprocessing.current_process().pid
   )
 
+  if not _check_child_settings(settings_dict, stop_event):
+    log.critical(
+      "Worker settings changed since startup. Restart the host before trading."
+    )
+    return
   ctx = WorkerContext(settings_dict)
   ctx.start_notification_job(stop_event)
 
@@ -128,25 +173,36 @@ def run_worker(
     log.info("[%s Process] Worker loop started.", label)
 
     processor.start_market_jobs(stop_event)
+    _start_readiness(processor, stop_event)
     processor.run(stop_event)
   except KeyboardInterrupt:
     log.info("[%s Process] Received shutdown signal.", label)
   except Exception as e:
     log.exception("[%s Process] Unexpected error: %s", label, e)
   finally:
-    if processor is not None:
-      try:
-        processor.shutdown()
-      except Exception:
-        log.exception("[%s Process] Error during processor shutdown.", label)
-      # Only pair a shutdown banner with a startup banner that actually fired.
-      if started:
-        try:
-          processor.send_shutdown_notification()
-        except Exception:
-          log.exception("[%s Process] Error sending shutdown notification.", label)
+    if hasattr(stop_event, "ready_at"):
+      stop_event.set()
+      stop_event.ready_at.value = 0
+    if isinstance(stop_event, WorkerThreadState):
+      stop_event.set()
+      stop_event.processor = None
+    _shutdown(processor, started, label)
     if settings.telegram.enabled and settings.telegram.log_errors_enabled:
       from worker.services.notification_service import telegram_log_handler
 
       telegram_log_handler.stop()
     log.info("[%s Process] Exiting.", label)
+
+
+def _shutdown(processor, started, label):
+  if processor is not None:
+    try:
+      processor.shutdown()
+    except Exception:
+      log.exception("[%s Process] Error during processor shutdown.", label)
+    # Only pair a shutdown banner with a startup banner that actually fired.
+    if started:
+      try:
+        processor.send_shutdown_notification()
+      except Exception:
+        log.exception("[%s Process] Error sending shutdown notification.", label)

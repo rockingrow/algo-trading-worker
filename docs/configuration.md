@@ -1,5 +1,52 @@
 # Settings (`worker/settings.py`)
 
+## Choosing a module
+
+Use one deployment directory per account. A blank or unsupported **MARKET_TYPE**
+stops startup. The application checks the selector before it reads any gateway.
+The matching Compose service or a supplied GATEWAY must agree with that choice.
+
+| File | Purpose |
+| --- | --- |
+| .env | MARKET_TYPE, NATS, Telegram, strategy, risk, logging, web and optional database path |
+| configs/crypto.toml | Binance credentials, testnet, leverage and position mode |
+| configs/ctrader.toml | cTrader demo identity, credentials, token path and FOREX options |
+| configs/mt5.toml | Terminal, login, server and FOREX options |
+| config/account.toml | Administrator-declared capital, capital_currency and trading balance |
+| configs/props/ftmo.toml | Optional account binding, preset, clock and max_daily_loss |
+
+Select **crypto**, **ctrader** or **mt5** in the root .env. The internal market
+and Broker identity remain CRYPTO/BINANCE, FOREX/CTRADER or FOREX/MT5.
+A named gateway file uses WORKER_NAME in the process environment. Its gateway
+must match MARKET_TYPE. The template uses the testnet for Binance and the demo
+endpoint for cTrader. Keep all completed files and backups private.
+
+~~~sh
+make init
+make config ACCOUNT=1
+make config GATEWAY=mt5
+make config PROP=ftmo
+make preflight
+~~~
+
+The first command initializes common settings. Choose only the templates you
+need and complete them before preflight. ACCOUNT and PROP refuse to overwrite
+existing files. The gateway generator backs up changed files. To migrate legacy
+Binance or MT5 credentials, use **make config GATEWAY=crypto FROM_ENV=legacy.env**
+or substitute mt5. This imports only platform settings. Copy shared values into
+a new .env based on the current example. Check the actual database path,
+testnet flag, account budget, risk and NATS login against the old deployment.
+Old all-in-one TOML and FOREX/CRYPTO dotenv selectors cannot start a service.
+
+## Prop trading
+
+Enable prop_enabled and set prop_firm at the top of the selected gateway TOML.
+Only FTMO 2-Step Swing on MT5 and demo cTrader is supported.
+See [startup and exposure checks](ftmo.md) and the [container runbook](containers.md).
+Use **make preflight** to run scripts.config in offline check mode.
+
+## Settings groups
+
 Configuration is grouped into nested `<specific>Settings` sub-models on the main `Settings`, so related options live together:
 
 | Group | Access | Covers |
@@ -8,15 +55,17 @@ Configuration is grouped into nested `<specific>Settings` sub-models on the main
 | `NatsSettings` | `settings.nats` | `url`, `user`, `token` — all three from the broker's operator (`/admin_worker_add`). `tls://` encrypts from the first byte, for a broker behind Tailscale Funnel or another TLS proxy. There is no list of strategies: the broker picks them |
 | `ForexSettings` | `settings.forex` | `platform`, MT5 `server`/`login`/`password`/`path`/`name`, hedging toggles, `max_risk_ratio` |
 | `CryptoSettings` | `settings.crypto` | `exchange`, API keys, `hedge_mode`, leverage caps, … |
+| `PropSettings` | `settings.prop` | [FTMO profile and strict daily loss ceiling](ftmo.md) |
+| `CTraderSettings` | `settings.ctrader` | [Demo OAuth, account and token path](ctrader.md) |
 | `StrategySettings` | `settings.strategy` | `slippage_deviation`, entry-drift limits, `magic_map`, TP1 overrides |
-| `RiskSettings` | `settings.risk` | `capital`, `risk_percentage`, `max_open_orders`, … |
+| `RiskSettings` | `settings.risk` | `capital`, `balance`, `risk_percentage`, `max_open_orders`, … |
 | `TelegramSettings` | `settings.telegram` | `enabled`, tokens, chat ids, error-log hook |
 | `DatabaseSettings` | `settings.database` | `file` |
 | `WebSettings` | `settings.web` | `host`, `port` |
 
 `market_type` and the derived `account_id` stay at the top level (`settings.market_type` / `settings.account_id`).
 
-- **Env vars are unchanged.** Each group is its own `BaseSettings` that reads the same flat variable names as before (e.g. `NATS_URL`, `MT5_LOGIN`, `MAX_LEVERAGE_CAP`) via per-field `validation_alias` — `.env` files and the initializer in `.env.example` need no changes.
+- **Shared settings** use the flat keys shown in .env.example. Gateway tables use the field names in their templates. Never keep a second copy of common values in a gateway TOML.
 - **A refused setting is reported without its input.** The startup error names the setting or the settings group and the reason; every settings class sets `hide_input_in_errors`, so check the value itself in `.env`. One message names values on purpose: a duplicate magic number lists the strategies and the number, so you can tell which entry to fix.
 - **One field reads no env var at all:** `risk.max_open_orders`. The broker owns that value (see [the `settings` ACK section](nats-system.md#worker_connected_ack-payload-broker--worker-reply)), so there is no `MAX_OPEN_ORDERS` variable and a line for it in a `.env` does nothing. The field survives with a default of `5` purely as the backfill until the first handshake lands, and its `validation_alias` points at a name nothing sets — without one, pydantic-settings would match the field *name* case-insensitively and a stale `MAX_OPEN_ORDERS` could quietly cap a worker below what the broker told it.
 - **Flat dict for subprocesses.** `Settings.flat_dump()` reproduces the original flat `settings_dict` (legacy keys, with `SecretStr`/enum values intact) that is handed across the multiprocessing fork boundary and consumed by gateways, factories and presenters via `settings_dict.get("<flat_key>")`. Read config off the nested objects (`settings.nats.url`); consume the fork-boundary dict off the flat keys (`settings_dict["nats_url"]`).

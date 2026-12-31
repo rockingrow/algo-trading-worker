@@ -52,7 +52,8 @@ class ExchangeCloseEvent:
   close_volume: float
   order_id: str
   client_order_id: str
-  realized_pnl: float = 0.0
+  realized_pnl: Optional[float] = None
+  filled_at: Optional[float] = None
 
 
 # Original order types that represent an exchange-managed protective exit.
@@ -129,7 +130,12 @@ def parse_order_trade_update(msg: Dict[str, Any]) -> Optional[ExchangeCloseEvent
     close_volume=close_volume,
     order_id=str(o.get("i") or ""),
     client_order_id=client_id,
-    realized_pnl=float(o.get("rp") or 0),
+    # A last-fill profit cannot represent a multi-fill order's total.
+    realized_pnl=float(o["rp"])
+    if o.get("rp") not in (None, "")
+    and (o.get("l") in (None, "") or float(o["l"]) == close_volume)
+    else None,
+    filled_at=float(o["T"]) / 1000 if o.get("T") else None,
   )
 
 

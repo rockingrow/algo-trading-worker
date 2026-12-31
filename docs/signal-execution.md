@@ -2,7 +2,14 @@
 
 Every incoming signal is parsed into a `SignalSchema` and passed to `SignalHandler.handle()`, which routes it — based on the `action` field — to the correct method on the market-agnostic `BaseMarketStrategy` (`ForexMarket` or `CryptoMarket`). The action-group logic below is identical for both markets; only the concrete executor/gateway underneath differs.
 
+With [FTMO protection](ftmo.md), FOREX checks the whole book before entry
+handling and verifies the final lot against current equity and server history.
+Entries cannot replace a live ticket via stale cleanup. Exit signals bypass the
+loss checks, including after the daily limit is reached.
+
 ## Action Groups
+
+The [cTrader demo gateway](ctrader.md) uses the FOREX rules with positions keyed by stable `positionId`. TP1 rounds the existing volume with the contract's lot rules even if a currency conversion quote is unavailable. All three gateways share the entry sizing selection below.
 
 | Group | Action(s) | Behaviour |
 | --- | --- | --- |
@@ -32,53 +39,27 @@ An entry may carry the same trade at other risks in `risk_levels`, keyed `"1"` t
 
 - **A whole percent from 1 to 5** replaces price, SL, TP and quantity with that level's. Guards, sizing, the stored position, the `TRADE` event and the messages all see those values.
 - **Any other percent (2.5), or a level the signal does not have**, keeps the book's SL and TP and changes the size alone. When a level was asked for, the entry message says it was missing.
-- **When the entry is sized from the payload's quantity** (below) and the level is missing, the broker's choice rescales that quantity by `percent / risk_percent`. `RISK_PERCENTAGE` never does so; the message then says that it was not applied.
 - **A level that is malformed**, states more risk than its number, has another set of targets than the entry, or a stop or target on the wrong side, counts as missing. It never refuses the signal.
 - An open position keeps the levels it was opened with. A `TP1` that is sized by its own `quantity` (`VOLUME_DECISION_ENABLED=false`) is multiplied by the ratio between the size opened and the size the signal asked for (`positions.quantity_scale`), so it closes the same share.
 - The broker's minimum lot is still a floor: on a small account the money at risk can exceed the level. `FOREX_MAX_RISK_RATIO` rejects such entries.
 - **A level wider than the book's own bracket outlives it.** When the book's bracket is hit, the strategy considers the trade closed and sends no exit for it. From then on such a position has its resting SL and TP, `/flat`, and the producer's `FLAT` when its market closes for the weekend.
 
-### Entry Sizing Mode — `USE_ACCOUNT_EQUITY` vs `position.use_equity_sizing`
+### Entry sizing mode
 
-An entry is sized in one of two ways: **equity sizing** (the worker computes the volume itself from risk % / SL against the account's *real* equity, and the payload's `quantity` is ignored) or **payload quantity** (the volume is `signal.quantity` as sent).
-
-Which one applies is resolved per signal, highest priority first:
-
-| Priority | Source | Value | Effect |
-| --- | --- | --- | --- |
-| 1 | `USE_ACCOUNT_EQUITY` (.env) | `true` | Equity sizing — live account equity is the risk base, `quantity` ignored |
-| 1 | `USE_ACCOUNT_EQUITY` (.env) | `false` | Payload quantity — the entry uses `signal.quantity` |
-| 2 | `position.use_equity_sizing` (payload) | `true` / `false` | Same meaning as above; consulted **only** when `USE_ACCOUNT_EQUITY` is unset |
-| 3 | neither is set | — | Legacy behaviour: `VOLUME_DECISION_ENABLED` decides, and risk sizing uses the fixed `CAPITAL` |
-
-`USE_ACCOUNT_EQUITY` is therefore **tri-state**: leave it out of `.env` (or comment it out) to let each position decide for itself; set it to `true`/`false` to override every incoming signal from the worker side. The startup banner reflects this — `USE_ACCOUNT_EQUITY: PER SIGNAL` when unset, `ENABLED` / `DISABLED` when set.
-
-When equity sizing is on but the account equity cannot be read, the entry falls back to the broker's **minimum** lot/qty rather than silently sizing off `CAPITAL`.
-
-```json
-{
-  "strategy": "MT5_GOLD_M5_V1",
-  "action": "LONG",
-  "symbol": "XAUUSD",
-  "price": 2000.0,
-  "quantity": 1.0,
-  "sl": 1990.0,
-  "use_equity_sizing": true
-}
-```
-
-With `USE_ACCOUNT_EQUITY` unset, the payload above ignores `quantity: 1.0` and sizes the lot from the live account equity, the resolved risk percent and the effective SL.
+Set USE_ACCOUNT_EQUITY in .env. A false or omitted value selects the fixed
+balance in config/account.toml. A true value requires live account equity.
+Neither the signal's quantity nor its use_equity_sizing flag can change this
+choice. VOLUME_DECISION_ENABLED still controls TP1 handling. The Worker sizes
+the entry from the resolved risk percentage and the distance to the effective
+stop. The actual capital figure is reserved for preflight calculations.
+See [FTMO limits](ftmo.md) for the account-wide stop test.
 
 ### Scale-In (Averaging) Positions
 
-A signal may carry an optional `is_scale_position` boolean and a nested `scaling` object (`tp`, `sl`, `quantity`). **The broker has already applied these multipliers** — `sl`, `tp1`, `tp2`, and `quantity` arrive as their final, scaled values. The `scaling` object is passed through as metadata only. The worker therefore uses the payload's SL/TP/quantity **verbatim** for order entry, notifications, and persistence; it never re-scales them.
-
-The one exception is risk-based sizing. When the worker sizes the entry itself (see [Entry Sizing Mode](#entry-sizing-mode--use_account_equity-vs-positionuse_equity_sizing)), it computes the entry volume from risk/capital-or-equity/SL and **ignores** `signal.quantity`. To keep a scale-in entry proportional, the executor re-applies `scaling.quantity` to that self-computed volume (sizing is linear in risk, so the lot/qty scales by the same factor). `scaling.tp`/`scaling.sl` are never re-applied.
-
-| Mode | What sizes the entry | Where `scaling.quantity` applies |
-| --- | --- | --- |
-| Payload-quantity mode | `signal.quantity` (already broker-scaled) | Not re-applied — used as-is |
-| Risk sizing (equity or `CAPITAL` base) | risk % / capital-or-equity / SL → computed volume | Re-applied to the computed volume |
+The Broker supplies the adjusted SL and TP levels. The Worker applies
+scaling.quantity once to risk when computing volume, because it does not
+use the payload's pre-scaled quantity. The stop and target multipliers
+are already in the signal.
 
 A signal without `is_scale_position: true` is passed through untouched (any `scaling` object is ignored), and an absent `scaling.quantity` leaves the computed volume unchanged.
 

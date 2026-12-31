@@ -11,6 +11,7 @@ working while new code can depend on the narrow repositories directly.
 from typing import Optional
 
 from worker.db import db_init
+from worker.db.daily_stats import ExitFill
 from worker.db.repository import (
   NotificationCycleRepository,
   NotificationOutboxRepository,
@@ -58,6 +59,9 @@ class DBService:
   def finalize_signal_attempt(self, log_id: int, **kwargs) -> bool:
     return self.positions.finalize_signal_attempt(log_id, **kwargs)
 
+  def has_unsettled_entry(self, market_type: str) -> bool:
+    return self.positions.has_unsettled_entry(market_type)
+
   def stale_signal_attempts(
     self, older_than_seconds: int = 120, market_type: Optional[str] = None
   ) -> list:
@@ -78,9 +82,17 @@ class DBService:
     gateway_return_code: Optional[int] = None,
     comment: Optional[str] = None,
     message: Optional[str] = None,
+    fills: tuple[ExitFill, ...] = (),
   ) -> bool:
     return self.positions.update_position_status(
-      ref_source_id, status, ref_id, closed_price, gateway_return_code, comment, message
+      ref_source_id,
+      status,
+      ref_id,
+      closed_price,
+      gateway_return_code,
+      comment,
+      message,
+      fills=fills,
     )
 
   def get_position(self, ref_source_id: str):

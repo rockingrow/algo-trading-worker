@@ -27,6 +27,8 @@ from __future__ import annotations
 
 from typing import Callable
 
+from worker.db.daily_stats import DailyStats
+from worker.db.repository import PositionRepository
 from worker.logger import get_logger
 from worker.schemas.notification_schema import (
   NotificationChannelEnum,
@@ -51,7 +53,12 @@ class WorkerContext:
   def __init__(self, settings_dict: dict) -> None:
     self.settings = settings_dict
 
-    self.db_service = DBService()
+    stats = (
+      DailyStats(settings_dict)
+      if settings_dict.get("account_id") and settings_dict.get("capital_currency")
+      else None
+    )
+    self.db_service = DBService(positions=PositionRepository(stats=stats))
     self.db_service.initialize()
 
     channel_ids = settings_dict.get("telegram_chat_channel_id") or [

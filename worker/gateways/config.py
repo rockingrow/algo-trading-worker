@@ -83,6 +83,17 @@ class ExecutionConfig:
   # broker's minimum lot is applied (FOREX_MAX_RISK_RATIO). 0 disables the check.
   # Read by ``ForexExecutor.entry_risk_rejection`` only.
   forex_max_risk_ratio: float = 0.0
+  prop_enabled: bool = False
+  prop_firm: str = ""
+  # Deployed workers always have an explicit sizing mode and an account file.
+  # Older injected configurations without one retain their legacy sizing API.
+  balance: Optional[float] = None
+  max_daily_loss: float = 0.0
+  order_loss_limit: Optional[float] = None
+  total_equity_floor: float = 0.0
+  entry_equity_floor: float = 0.0
+  ftmo_currency: str = ""
+  ftmo_mt5_utc_offset_minutes: Optional[int] = None
 
   @classmethod
   def from_dict(cls, settings_dict: dict) -> "ExecutionConfig":
@@ -104,10 +115,22 @@ class ExecutionConfig:
       ),
       use_custom_risk_percentage=settings_dict.get("use_custom_risk_percentage", False),
       forex_max_risk_ratio=settings_dict.get("forex_max_risk_ratio") or 0.0,
+      prop_enabled=settings_dict.get("prop_enabled", False),
+      prop_firm=settings_dict.get("prop_firm", ""),
+      balance=settings_dict.get("balance"),
+      max_daily_loss=settings_dict.get("max_daily_loss", 0.0),
+      order_loss_limit=settings_dict.get("order_loss_limit"),
+      total_equity_floor=settings_dict.get("total_equity_floor", 0.0),
+      entry_equity_floor=settings_dict.get("entry_equity_floor", 0.0),
+      ftmo_currency=settings_dict.get("ftmo_currency", ""),
+      ftmo_mt5_utc_offset_minutes=settings_dict.get("ftmo_mt5_utc_offset_minutes"),
     )
 
   def resolve_equity_sizing(self, signal_flag: Optional[bool]) -> Optional[bool]:
     """Decide how an entry is sized, by priority.
+
+    With an account file, false always means fixed balance. The legacy rules
+    below apply to injected configurations without a balance only.
 
     *signal_flag* is ``position.use_equity_sizing`` from the payload.
 
@@ -121,6 +144,8 @@ class ExecutionConfig:
     ``True``  → size from the live account equity and ignore ``quantity``.
     ``False`` → size from the payload's ``quantity``.
     """
+    if self.balance is not None:
+      return bool(self.use_account_equity)
     if self.use_account_equity is not None:
       return bool(self.use_account_equity)
     if signal_flag is not None:
@@ -134,6 +159,8 @@ class ExecutionConfig:
     Explicit equity sizing (env or payload) decides; with neither expressed the
     legacy ``VOLUME_DECISION_ENABLED`` switch does.
     """
+    if self.balance is not None:
+      return False
     equity_sizing = self.resolve_equity_sizing(signal_flag)
     if equity_sizing is not None:
       return equity_sizing is False

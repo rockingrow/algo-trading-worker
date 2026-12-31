@@ -91,7 +91,8 @@ _BUSY_RETCODES = frozenset({10024})
 # live with no stop and no DB row, which is the same harm the Binance side was
 # fixed for. Named rather than read off the module so a terminal build that omits
 # the constant cannot break the check.
-_UNKNOWN_OUTCOME_RETCODES = frozenset({10012})
+# PLACED and DONE_PARTIAL are not refusals. A replay could open a second trade.
+_UNKNOWN_OUTCOME_RETCODES = frozenset({10008, 10010, 10012})
 # Client-side ``last_error`` codes that leave the same question open when
 # ``order_send`` returns no result at all: RES_E_INTERNAL_FAIL_RECEIVE (-10002),
 # the request went out and the answer was lost, and
@@ -188,11 +189,15 @@ class MT5Gateway(BasePlatformGateway):
     path: Optional[str] = None,
     slippage_deviation: int = 20,
     mt5_api: Optional[Mt5GatewayProtocol] = None,
+    ftmo_enabled: bool = False,
+    utc_offset_minutes: Optional[int] = None,
   ) -> None:
     if mt5_api is None:
       import MetaTrader5 as mt5_api  # lazy: native extension only needed at runtime
 
     self._mt5 = mt5_api
+    self._ftmo = ftmo_enabled
+    self.utc_offset_minutes = utc_offset_minutes
     self._deviation = slippage_deviation
     self._bridge = MT5(server=server, login=login, password=password, path=path)
     self._resolver = SymbolResolver(mt5_api)
@@ -212,21 +217,65 @@ class MT5Gateway(BasePlatformGateway):
         self._bridge.shutdown()
 
   def is_connected(self) -> bool:
-    return self._bridge.is_connected()
+    return self._bridge.is_connected() and self._account_matches()
+
+  def _account_matches(self):
+    if not self._ftmo:
+      return True
+    from worker.gateways.forex.mt5.ftmo import account_matches
+
+    return account_matches(self._mt5, self._bridge.login, self._bridge.server)
+
+  def verified_account(self):
+    from worker.gateways.forex.mt5.ftmo import verified_account
+
+    return verified_account(self._mt5, self._bridge.login, self._bridge.server)
+
+  def is_ready(self):
+    if not self._ftmo:
+      info = self._mt5.terminal_info()
+      return bool(
+        info and info.connected and info.trade_allowed and not info.tradeapi_disabled
+      )
+    try:
+      self.verified_account()
+      return True
+    except (AttributeError, ValueError):
+      return False
+
+  def ftmo_snapshot(self, day, now, symbol):
+    from worker.gateways.forex.mt5.ftmo import snapshot
+
+    if not self._ftmo:
+      raise ValueError("MT5 account checks required")
+    return snapshot(self, day, now, symbol)
+
+  def stop_loss_amount(self, symbol, side, volume, reference, stop):
+    from worker.gateways.forex.mt5.ftmo import fresh_tick
+
+    fresh_tick(self._mt5, symbol, self.utc_offset_minutes)
+    action = (
+      self._mt5.ORDER_TYPE_BUY if side == SIDE_LONG else self._mt5.ORDER_TYPE_SELL
+    )
+    return -self._mt5.order_calc_profit(action, symbol, volume, reference, stop)
 
   def reconnect(self, max_attempts: int = 0, delay_seconds: float = 10.0) -> bool:
     with self._session_change() as owned:
       # Either the other thread restored the session while this one waited, or
       # it is still busy and this caller gives up rather than queue behind it.
       if not owned or self._bridge.is_connected():
-        return self._bridge.is_connected()
-      return self._bridge.reconnect(
-        max_attempts=max_attempts, delay_seconds=delay_seconds
+        return self.is_connected()
+      return (
+        self._bridge.reconnect(max_attempts=max_attempts, delay_seconds=delay_seconds)
+        and self._account_matches()
       )
 
   def restart_terminal(self, startup_wait: float = 15.0) -> bool:
     with self._session_change() as owned:
       if not owned:
+        return False
+      if self._ftmo and self._bridge.is_connected() and not self._account_matches():
+        logger.critical("Wrong MT5 account. Refusing to restart another session.")
         return False
       return self._bridge.restart_terminal(startup_wait=startup_wait)
 
@@ -299,11 +348,15 @@ class MT5Gateway(BasePlatformGateway):
   # ── Positions ─────────────────────────────────────────────────────────── #
 
   def get_positions(self, symbol: Optional[str] = None) -> List[PlatformPosition]:
+    if not self._account_matches():
+      raise PositionsUnavailableError("Unexpected MT5 account")
     raw = (
       self._mt5.positions_get(symbol=symbol)
       if symbol is not None
       else self._mt5.positions_get()
     )
+    if not self._account_matches():
+      raise PositionsUnavailableError("MT5 account changed during read")
     if raw is None:
       # positions_get() returns None on an error (terminal offline, IPC lost) and
       # an empty tuple for a flat book. Mapping None to [] made every caller read
@@ -444,6 +497,13 @@ class MT5Gateway(BasePlatformGateway):
     the first attempt, and the caller keeps owning the interpretation.
     """
     for attempt in range(1, _BUSY_SEND_ATTEMPTS + 1):
+      if not self._account_matches():
+        raise PositionsUnavailableError("Refusing to send to another MT5 account")
+      if self._ftmo and label == "place_order":
+        try:
+          self.verified_account()
+        except (AttributeError, ValueError) as exc:
+          raise PositionsUnavailableError("MT5 entry permissions changed") from exc
       result = self._mt5.order_send(request)
       if result is not None and result.retcode == self._mt5.TRADE_RETCODE_DONE:
         return result
@@ -536,6 +596,10 @@ class MT5Gateway(BasePlatformGateway):
     # order id, so there is nothing to look the order up by afterwards — this
     # snapshot is the only handle on "did my order land".
     before = self._position_tickets(symbol, magic)
+    if self._ftmo and before is None:
+      return TradeResult.fail(
+        "FTMO requires a position snapshot", failure=TradeFailureEnum.NOT_SENT
+      )
     result = self._send_order_request(request, "place_order")
 
     if result is None:
@@ -631,7 +695,10 @@ class MT5Gateway(BasePlatformGateway):
           f"comment: {result.comment}"
         )
         return self._resolve_unknown_close(
-          position, close_volume, f"retcode={result.retcode} {result.comment}"
+          position,
+          close_volume,
+          f"retcode={result.retcode} {result.comment}",
+          partial_or_pending=result.retcode in {10008, 10010},
         )
       logger.error(
         f"[close_position] Rejected, retcode={result.retcode}, comment: {result.comment}"
@@ -648,7 +715,12 @@ class MT5Gateway(BasePlatformGateway):
     )
 
   def _resolve_unknown_close(
-    self, position: PlatformPosition, close_volume: float, cause: str
+    self,
+    position: PlatformPosition,
+    close_volume: float,
+    cause: str,
+    *,
+    partial_or_pending=False,
   ) -> TradeResult:
     """Settle a close whose ``order_send`` ended without a definitive answer.
 
@@ -677,9 +749,15 @@ class MT5Gateway(BasePlatformGateway):
           return TradeResult.ok(
             ticket=str(position.ticket),
             volume=close_volume,
+            cumulative_profit=True,
             profit=self.get_position_realized_pnl(position.ticket),
           )
         if still.volume < position.volume:
+          if (self._ftmo or partial_or_pending) and close_volume >= position.volume:
+            return TradeResult.fail(
+              "Full close only partially filled. Reconcile the remaining volume.",
+              failure=TradeFailureEnum.OUTCOME_UNKNOWN,
+            )
           # A partial close landed. Report the volume that actually went, not
           # the volume asked for, so the tracked row stays true to the broker.
           closed = position.volume - still.volume
@@ -694,6 +772,7 @@ class MT5Gateway(BasePlatformGateway):
           return TradeResult.ok(
             ticket=str(position.ticket),
             volume=closed,
+            cumulative_profit=True,
             profit=self.get_position_realized_pnl(position.ticket),
           )
       if attempt < _ORDER_LOOKUP_ATTEMPTS - 1:

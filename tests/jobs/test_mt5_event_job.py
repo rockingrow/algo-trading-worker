@@ -11,7 +11,7 @@ import threading
 import pytest
 
 from worker.gateways.forex.executor import ForexExecutor
-from worker.gateways.forex.mt5.close_detector import (
+from worker.gateways.forex.terminal_close import (
   TerminalClosedEvent,
   TerminalCloseReason,
 )

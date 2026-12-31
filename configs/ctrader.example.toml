@@ -1,0 +1,22 @@
+gateway = "ctrader"
+
+# !!! WARNING / ERROR !!! Startup stops if the fund file is missing or the
+# stop loss reaches 1% of capital (or live equity) or the daily limit. See docs/ftmo.md.
+prop_enabled = false
+prop_firm = "ftmo"
+
+[ctrader]
+env = "demo"
+client_id = ""
+client_secret = ""
+account_id = 0
+login = 0
+redirect_uri = ""
+name = "cTrader demo"
+token_file = "data/ctrader.token.json"
+
+[forex]
+hedge_mode = true
+allow_multi_strategy_per_symbol = false
+allow_multi_positions_per_symbol = false
+max_risk_ratio = 0.0

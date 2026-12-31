@@ -16,6 +16,7 @@ runs via :class:`~worker.market.ThreadGatewayOrchestrator` (thread, not process)
 from __future__ import annotations
 
 import multiprocessing
+import time
 from typing import Optional
 
 
@@ -33,6 +34,8 @@ class WorkerProcessManager:
     self._stopping = False
 
   def _spawn(self) -> multiprocessing.Process:
+    # Recreate the heartbeat for each generation. The parent never invokes MT5.
+    self._stop_event.ready_at = multiprocessing.RawValue("d", 0)
     return multiprocessing.Process(
       target=self._worker_fn,
       args=(self._settings_dict, self._stop_event),
@@ -64,6 +67,11 @@ class WorkerProcessManager:
     self._stop_event.clear()
     self._process = self._spawn()
     self._process.start()
+
+  @property
+  def ready(self) -> bool:
+    stamp = getattr(self._stop_event, "ready_at", None)
+    return bool(stamp and stamp.value and 0 <= time.monotonic() - stamp.value < 15)
 
   @property
   def is_alive(self) -> bool:

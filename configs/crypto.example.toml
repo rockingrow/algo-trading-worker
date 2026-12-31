@@ -1,0 +1,18 @@
+gateway = "crypto"
+
+prop_enabled = false
+prop_firm = ""  # No crypto fund profile is supported.
+
+[crypto]
+exchange = "BINANCE"
+account_id = ""
+api_key = ""
+api_secret = ""
+testnet = true
+quote_asset = "USDT"
+hedge_mode = true
+allow_multi_strategy_per_symbol = false
+leverage_init_symbols = []
+max_leverage_cap = 10
+min_leverage_cap = 5
+use_custom_leverage = false
