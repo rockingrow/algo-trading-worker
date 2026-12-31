@@ -450,6 +450,7 @@ class ForexSignalProcessor(BaseSignalProcessor):
   def _position_cdc_kwargs(self) -> Dict[str, Any]:
     return {
       "account_info_fn": self.gateway.get_account,
+      "closed_pnl_fn": getattr(self.gateway, "closed_position_pnl", None),
       "account_name": self.settings.get("mt5_name"),
       "strategy_magic_map": self.settings.setdefault("strategy_magic_map", {}),
     }

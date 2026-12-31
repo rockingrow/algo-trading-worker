@@ -1,6 +1,7 @@
 {
   "signal_id": "sig_123456789_flat",
   "signal_uxid": "9F2C4B7E18A3D605",
+  "exit_reason": null,
   "strategy": "MT5_GOLD_M5_V1",
   "timestamp": "2026-04-18T21:55:00+00:00",
   "action": "FLAT",

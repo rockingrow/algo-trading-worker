@@ -177,6 +177,7 @@ def _published_trade_event(name, document):
     },
     market_type=document["market"],
     gateway=document["gateway"],
+    closed_pnl_fn=lambda ticket: document["realized_pnl"],
   )
   rejected = document["status"] == PositionStatusEnum.REJECTED.value
   created = document["event"] == "CREATED"

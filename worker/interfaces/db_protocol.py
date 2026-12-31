@@ -87,7 +87,14 @@ class PositionSyncStoreProtocol(Protocol):
   """Change-data-capture access used by PositionCDC."""
 
   def get_pending_sync_positions(self) -> List[Dict[str, Any]]: ...
-  def mark_position_synced(self, position_id: int, sync_version: int) -> bool: ...
+  def mark_position_synced(
+    self,
+    position_id: int,
+    sync_version: int,
+    *,
+    current: str = "PENDING",
+    following: str = "PUBLISHED",
+  ) -> bool: ...
 
 
 class TerminalCloseStoreProtocol(Protocol):

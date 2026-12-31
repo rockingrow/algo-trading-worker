@@ -804,6 +804,27 @@ class MT5Gateway(BasePlatformGateway):
     )
     return None
 
+  def closed_position_pnl(self, position_ticket: Any) -> Optional[float]:
+    """CDC can run before the final deal lands. Never publish a partial total."""
+    deals = self._history_deals("position", position_ticket)
+    if not deals:
+      return None
+    # MT5 DEAL_ENTRY_IN, OUT and OUT_BY. Reversals are ambiguous.
+    entries = exits = 0.0
+    for deal in deals:
+      volume = getattr(deal, "volume", None)
+      if not volume or getattr(deal, "profit", None) is None:
+        return None
+      if deal.entry == 0:
+        entries += volume
+      elif deal.entry in (1, 3):
+        exits += volume
+      else:
+        return None
+    if not entries or abs(entries - exits) > 1e-8:
+      return None
+    return deals_realized_pnl(deals)
+
   def get_position_realized_pnl(self, position_ticket: Any) -> Optional[float]:
     """Net realized PnL of a whole position, summed over all of its deals.
 
